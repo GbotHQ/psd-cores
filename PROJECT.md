@@ -1,0 +1,416 @@
+# psd-cores — shared PSD reader/writer
+
+**Status:** initialized; design proposed, no implementation yet.  
+**Repository:** `~/dev/psd-cores`  
+**Library/package:** `psd-core` (`psd-core::psd-core`)  
+**Consumers:** Sunder (`~/dev/sunder`), Mica (`~/dev/3d-anime/mica`), AnimeEffects (`~/dev/AnimeEffects`).
+
+This repository is the source of truth for PSD/PSB parsing and writing. Consumer
+projects reference this document and the installed library; they do not embed a
+copy of the parser or a second PSD implementation.
+
+## 1. Purpose
+
+One neutral PSD/PSB library that is at least as capable as the three current
+approaches, without inheriting their app-specific policy:
+
+- **Mica** has a broad native reader but writes an 8-bit Mica package and skips
+  layer kinds its 3D model cannot represent.
+- **Sunder** needs 8/16-bit tiled import and round-trip export with stable IDs
+  and a sidecar for app-only state.
+- **AnimeEffects** has a neutral `PSDFormat`-style model and a writer, but its
+  reader is older, limited to raw/RLE channels, and the project is GPLv3.
+
+The library owns the format model and the reader/writer. Each consumer owns an
+adapter that maps the neutral model to its own document, caps, rasterization,
+and output formats.
+
+## 2. Non-negotiable rules
+
+1. **No Qt, no UI, no app types in the core.** C++20, standard library only.
+   Optional Qt adapters belong in consumer repositories.
+2. **No app caps or app policy in the parser.** No hard-coded art, layer, or
+   memory limits. Callers pass a memory budget and decide whether to skip,
+   downscale, rasterize, or reject.
+3. **No PNG/package output.** The library exposes channel data; app adapters
+   write packages, PNGs, tiles, or project files.
+4. **No silent data loss.** Every layer record and additional-info block is
+   exposed. Unsupported typed semantics are diagnostics, not silent drops.
+5. **No compositing baked into parsing.** Expose clipping, blend mode, group
+   blend, opacity, and masks. Optional composition is a separate module.
+6. **Lazy/streaming channels.** Large PSDs must not require every decoded layer
+   in memory. Channel data is decoded on demand under a caller budget.
+7. **One parser and one writer.** Consumers link the same library; adapters may
+   not fork parsing logic.
+8. **License-clean.** No AnimeEffects GPL code is copied. Reading its behavior
+   and using it as a black-box oracle is allowed. `psd_sdk` (BSD-2-Clause) may
+   be used as a reference or base, with notices preserved.
+9. **No Python at runtime.** Python is allowed only for development validation
+   and corpus generation.
+10. **Fuzz and corpus gates.** A parser change without a fixture or fuzz
+    coverage is incomplete.
+
+## 3. Scope
+
+### 3.1 v1 reader
+
+- PSD and PSB; PSD version 1 and PSB version 2.
+- RGB, grayscale, CMYK, and Lab; duotone/multichannel via grayscale/mapped
+  fallback where the file permits.
+- 8, 16, and 32-bit channels. 32-bit float data is exposed as native channel
+  data; conversion is an adapter decision.
+- Raw, RLE, ZIP, and ZIP-with-prediction channel compression.
+- Pixel layers, groups/folders, layer masks, vector masks (structurally), and
+  merged composite.
+- Layer IDs (`lyid`), Unicode names (`luni`), visibility, opacity, blend mode,
+  clipping, fill opacity, flags, section dividers.
+- Image resources, ICC profile, resolution, guides, and unknown resource blocks.
+- Text, adjustment, and smart-object layers are structurally exposed; their
+  descriptors and raw tagged blocks are preserved. Live execution is out of
+  scope.
+
+### 3.2 v1 writer
+
+- PSD and PSB; RGB and grayscale; 8 and 16-bit. CMYK/Lab writing is post-v1.
+- Pixel layers, groups, masks, stable layer IDs, names, visibility, opacity,
+  blend modes in the supported set, clipping, and flags.
+- Raw and RLE channel writing in v1; ZIP writing may follow.
+- Preserve unknown additional-info/resource blocks when round-tripping; report
+  blocks that cannot be preserved.
+- Write the merged composite from caller-supplied data or an explicit
+  compose pass. Never invent a composite silently.
+- No app-specific depth, pivots, rig hierarchy, or sidecar fields; those stay in
+  consumer sidecars.
+
+### 3.3 Explicit non-goals
+
+- Live text layout/editing.
+- Executing smart-object contents or Photoshop layer effects.
+- A Photoshop-compatible renderer/compositor.
+- App document models, undo, tiles, GPU upload, or UI.
+- Python tooling at runtime.
+
+## 4. Model and API shape
+
+The exact API is not frozen; this is the intended shape.
+
+```cpp
+namespace psd {
+
+struct Header {
+  uint16_t version;       // 1 = PSD, 2 = PSB
+  uint16_t channels;
+  uint32_t width;
+  uint32_t height;
+  uint16_t depth;         // 8, 16, 32
+  uint16_t colorMode;
+};
+
+struct AdditionalInfo {
+  std::array<char, 4> key;
+  std::vector<std::byte> data;
+};
+
+struct ResourceBlock {
+  uint16_t id;
+  std::string name;            // Pascal/UTF-8 where available
+  std::vector<std::byte> data;
+};
+
+struct Mask {
+  Rect rect;
+  uint8_t defaultColor = 0;
+  uint8_t flags = 0;
+  bool hasReal = false;
+  uint8_t realFlags = 0;
+  uint8_t realUserBackground = 0;
+  Rect realRect;
+};
+
+struct Channel {
+  int16_t id;
+  uint16_t compression;
+  uint16_t depth;
+  // Decoded lazily under ReadOptions::memoryBudget.
+  std::shared_ptr<const ChannelData> data;
+};
+
+struct ImageData {
+  uint16_t compression;
+  bool hasTransparency = false;
+  std::vector<Channel> channels;
+};
+
+enum class LayerKind {
+  Pixel, Group, Text, Adjustment, SmartObject, Unknown
+};
+
+struct Layer {
+  int32_t psdId = -1;          // lyid when present
+  std::string name;            // UTF-8
+  std::string unicodeName;     // luni when present
+  Rect rect;
+  LayerKind kind = LayerKind::Unknown;
+  std::vector<Channel> channels;
+  std::optional<Mask> mask;
+  std::array<char, 4> blendMode; // 8BIM fourcc
+  uint8_t opacity = 255;
+  uint8_t fillOpacity = 255;
+  uint8_t clipping = 0;
+  uint8_t flags = 0;
+  std::vector<AdditionalInfo> additionalInfo;
+  std::vector<Layer> children;  // groups; empty for leaves
+};
+
+struct Document {
+  Header header;
+  std::vector<ResourceBlock> imageResources;
+  std::vector<Layer> layers;    // document tree order
+  std::shared_ptr<const ImageData> composite; // merged image, optional
+  std::vector<AdditionalInfo> globalAdditionalInfo;
+  std::vector<std::byte> colorModeData;
+  Diagnostics diagnostics;
+};
+
+struct ReadOptions {
+  size_t memoryBudget = 0;      // 0 = library default, not an app cap
+  bool decodeChannels = true;
+  bool decodeComposite = true;
+};
+
+struct WriteOptions {
+  uint16_t depth = 8;
+  uint16_t version = 1;         // 2 for PSB
+  bool preserveUnknown = true;
+  bool writeComposite = true;
+};
+
+enum class InterleavedFormat { Gray8, Gray16, RGB8, RGB16, RGBA8, RGBA16 };
+
+struct Image {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  InterleavedFormat format = InterleavedFormat::RGBA8;
+  std::vector<std::byte> pixels;
+};
+
+Result<Document> read(std::span<const std::byte> bytes, const ReadOptions&);
+Result<Document> read(const std::filesystem::path&, const ReadOptions&);
+Result<void> write(const Document&, const WriteOptions&, std::ostream&);
+Result<void> write(const Document&, const WriteOptions&,
+                   const std::filesystem::path&);
+
+} // namespace psd
+```
+
+Rules for the model:
+
+- Layer rects use PSD canvas coordinates; adapters convert.
+- Channels are planar and keep their native bit depth. The library never forces
+  RGBA8 or premultiplied alpha.
+- `Layer::children` represents group structure; the flat serialized layer order
+  remains available for round-trip.
+- `psdId` is the stable match key. Empty/absent IDs are reported, not invented.
+- `additionalInfo` preserves unknown keys byte-for-byte for round-trip.
+- `Diagnostics` carries severity, code, message, byte offset, and layer path.
+- Errors never throw across the public API; use `Result<T>`.
+
+Optional `compose` module:
+
+```cpp
+namespace psd::compose {
+struct Options {
+  bool bakeClipping = false;
+  bool applyGroupBlend = false;
+  bool rasterizeUnsupported = false;
+  uint16_t outputDepth = 0;     // 0 = native
+};
+Result<Image> flatten(const Document&, const Options&);
+}
+```
+
+`flatten()` is for consumers that need a preview or app package. The reader
+does not apply these options implicitly.
+
+## 5. Architecture
+
+```text
+psd-cores/
+  include/psd/            public model, reader, writer, diagnostics
+  src/model/              document/layer/channel types, diagnostics
+  src/reader/             header, resources, layer records, channels, composite
+  src/writer/             PSD/PSB serialization, block preservation
+  src/codecs/             raw, RLE, ZIP, ZIP-prediction
+  src/compose/            optional flatten/rasterize helpers
+  tests/                  unit, round-trip, corpus, cross-app adapters
+  fuzz/                   reader/writer targets
+  cmake/                  package config
+  PROJECT.md
+```
+
+- Static library by default; no ABI promise across compilers.
+- CMake package config: `find_package(psd-core CONFIG REQUIRED)` and
+  `target_link_libraries(app PRIVATE psd-core::psd-core)`.
+- Public headers are C++20 and have no Qt includes.
+- Reader owns bounds checks; no pointer arithmetic escapes the parser.
+- Writer uses a two-pass or seekable stream for section lengths; PSB lengths are
+  checked for overflow.
+
+## 6. Versioning and consumption
+
+Repository: `~/dev/psd-cores`.
+
+- **SemVer.** `0.x` while the API is unstable; `1.0` when reader, writer, and
+  corpus are stable.
+- **Major** for API or observable behavior breaks, **minor** for features,
+  **patch** for fixes/security.
+- Apps pin an exact tag/commit. They do not track `main`.
+- No lockstep: Mica, Sunder, and AnimeEffects may use different versions.
+- Static linking avoids cross-app ABI problems. If a shared build is ever
+  shipped, add `SOVERSION` and a compatibility policy.
+- The library owns parser/writer/corpus/fuzz CI. Each app owns its adapter and
+  integration tests against its pinned version.
+- Release note includes migrations and parser behavior changes.
+- Security fixes are released as patches; consumers update when they can.
+
+Consumption pattern:
+
+```text
+psd-core ──► Mica adapter         ──► Mica package / PSD writer
+         ├─► Sunder adapter       ──► 16-bit tiles / sidecar merge
+         └─► AnimeEffects adapter ──► project nodes / PSD writer
+```
+
+Adapters may not add a second parser. App-specific caps, flattening, and
+sidecars stay in the app.
+
+## 7. Consumer responsibilities
+
+### Sunder
+
+- Map `psd::Document` to tiled 16-bit document layers.
+- Own round-trip sidecar, stable ID merge, conflicts, and orphan policy.
+- Own 8-bit/16-bit export policy and PSD writer configuration.
+- Use `psd_sdk` only as a transitional parser/oracle until `psd-core` passes the
+  combined corpus; then remove it from the runtime.
+
+### Mica
+
+- Map pixel layers/masks/groups to its 3D layer model; keep depth/pivots in
+  Mica's own sidecar.
+- Keep the current 8-bit package adapter as a consumer option, not a library
+  limitation.
+- Use the shared writer for PSD/PSB export; do not maintain a second writer.
+- Depth fields, sculpt data, and 3D camera state are never written as PSD
+  layer data.
+
+### AnimeEffects
+
+- Map the neutral model to its resource/project nodes.
+- Remain GPLv3; a permissively licensed library can be consumed by a GPLv3
+  application.
+- Use its existing writer behavior as a conformance reference, not as code to
+  copy.
+
+## 8. Testing and corpus
+
+- Fixtures generated with psd-tools (dev-only), Photoshop versions named in each
+  consumer's compatibility matrix, CC0/public-domain PSDs, and synthetic edge
+  cases.
+- Coverage: PSD/PSB, 8/16/32-bit read, layers/groups/masks/IDs, clipping, group
+  blend, unknown blocks, raw/RLE/ZIP channels, malformed/truncated files,
+  oversized dimensions, and writer round-trips.
+- Cross-app tests: each adapter imports the same fixture and reports structure;
+  the library does not compare app renderings.
+- Black-box comparison with AnimeEffects and Mica on their fixtures validates
+  parity without copying their code.
+- Fuzz targets for reader and writer; no crashes, hangs, OOM, or out-of-bounds.
+- Performance: bounded memory, streaming channels, no full-document copies.
+- Corpus licensing: do not vendor research-only or unclear-license PSDs; use
+  generated fixtures where possible.
+
+## 9. Licensing
+
+**Decision pending.** The intended library license is **Apache-2.0** or
+**BSD-2-Clause**, both GPLv3-compatible and permissive enough for proprietary
+consumers.
+
+- `psd-cores` source is original or contributed by copyright holders who can
+  license it under the chosen permissive terms.
+- No AnimeEffects GPL code is copied; its behavior is used as a black-box reference,
+  with provenance review before any code contribution from that project.
+- `psd_sdk` (BSD-2-Clause) may be used as a reference/base with notices.
+- Mica's own license stays separate; it is currently all-rights-reserved. It may
+  consume the permissive library.
+- Sunder remains proprietary unless it chooses otherwise; it may consume the
+  permissive library with notices.
+- AnimeEffects remains GPLv3 and may consume the permissive library.
+- Add a `LICENSE` file and SPDX headers before the first public release.
+- No legal advice; confirm provenance and compatibility before distribution.
+
+## 10. Milestones
+
+### P0 — Skeleton and corpus
+
+- Repository, CMake package skeleton, public headers, diagnostics, test harness.
+- License decision and `LICENSE` file.
+- Corpus generator and fixture manifest.
+- **Exit:** package config builds; no consumer code yet.
+
+### P1 — Reader
+
+- Header, resources, layer records, groups, masks, IDs.
+- Raw/RLE channels; 8/16-bit; PSD/PSB.
+- Lazy channel decode and memory budget.
+- **Exit:** all corpus files parse structurally; malformed files fail with
+  diagnostics; fuzz targets clean for the initial window.
+
+### P2 — Writer and round-trip
+
+- PSD/PSB writer for raster layers/groups/masks/IDs, 8/16-bit, raw/RLE.
+- Preserve unknown blocks; report what cannot be preserved.
+- Round-trip structure and pixels; no silent loss.
+- **Exit:** combined corpus imports and re-exports; consumer round-trip fixtures
+  pass.
+
+### P3 — Adapters and migration
+
+- Mica adapter (package + writer), Sunder adapter (tiles + sidecar),
+  AnimeEffects adapter (project nodes).
+- Keep transitional parsers until each adapter passes; remove duplicate runtime
+  paths one at a time.
+- **Exit:** no app runs three parsers; each app has a pinned library version and
+  its own integration tests.
+
+### P4 — Breadth and hardening
+
+- ZIP/ZIP-prediction read, 32-bit read, CMYK/Lab read, text/smart-object/
+  adjustment structural exposure, PSB writer breadth.
+- Fuzz, performance, security, and compatibility hardening.
+- **Exit:** 1.0 criteria: one core, one writer, no app caps in core, combined
+  corpus/fuzz clean, license/provenance complete.
+
+## 11. Risks and decisions
+
+| Risk | Mitigation |
+|---|---|
+| GPL contamination from AnimeEffects | Read behavior only; no code copy; provenance review; permissive base |
+| Mica has no license | Add explicit Mica license; library contributions get their own permissive terms |
+| Writer round-trip loses unknown data | Preserve raw blocks; diagnostics; corpus round-trip tests |
+| Text/smart-object/adjustment scope balloons | Expose structurally; no live execution; composition optional |
+| Three consumers force API churn | Neutral model; SemVer; adapters; no app policy in core |
+| Large PSD memory blowup | Lazy channels; caller memory budget; streaming tests |
+| Corpus license/provenance | Generated/CC0 fixtures; separate corpus repo if needed |
+| `psd_sdk` is insufficient | Use as BSD reference/base; replace internally without changing API |
+| Mica/Sunder/AnimeEffects differ on layer semantics | Adapter tests; shared structural corpus; app-specific policy outside core |
+
+## 12. Open decisions
+
+1. Library license: Apache-2.0 vs BSD-2-Clause.
+2. CMake package name finalization: repository `psd-cores`, target
+   `psd-core::psd-core`.
+3. Whether `psd_sdk` is a base or only a reference.
+4. Writer compression defaults and whether ZIP write is v1.
+5. Corpus location: `tests/fixtures` vs separate `psd-cores-corpus`.
+6. Minimum Photoshop versions for writer compatibility.
+7. Whether a C ABI is ever needed; C++ static is the default.
