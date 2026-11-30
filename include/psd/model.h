@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -13,6 +14,14 @@
 #include <vector>
 
 namespace psd {
+
+/// Safety limit on nested group depth. A PSD/PSB layer list is a flat array, so
+/// a hostile file can describe arbitrarily deep nesting. The reader flattens
+/// groups nested deeper than this at the enclosing level and reports
+/// DiagnosticCode::LayerStructureRepaired; the writer rejects a model deeper
+/// than this with ErrorCode::UnsupportedFeature. The limit keeps reader and
+/// writer recursion (and Layer destruction) well inside a normal thread stack.
+inline constexpr std::uint32_t kMaxLayerDepth = 128U;
 
 /// Rectangle in PSD canvas coordinates. PSD stores top/left/bottom/right;
 /// right and bottom are exclusive.
@@ -22,11 +31,31 @@ struct Rect {
     std::int32_t bottom = 0;
     std::int32_t right = 0;
 
+    /// Saturating difference. Valid PSD rectangles fit in int32, but a
+    /// malformed record can carry INT32_MIN/INT32_MAX corners; computing the
+    /// difference in int32 would be signed overflow (UB) before the reader can
+    /// reject the value.
     [[nodiscard]] constexpr std::int32_t width() const noexcept {
-        return right - left;
+        const std::int64_t delta =
+            static_cast<std::int64_t>(right) - static_cast<std::int64_t>(left);
+        if (delta > std::numeric_limits<std::int32_t>::max()) {
+            return std::numeric_limits<std::int32_t>::max();
+        }
+        if (delta < std::numeric_limits<std::int32_t>::min()) {
+            return std::numeric_limits<std::int32_t>::min();
+        }
+        return static_cast<std::int32_t>(delta);
     }
     [[nodiscard]] constexpr std::int32_t height() const noexcept {
-        return bottom - top;
+        const std::int64_t delta = static_cast<std::int64_t>(bottom) -
+                                   static_cast<std::int64_t>(top);
+        if (delta > std::numeric_limits<std::int32_t>::max()) {
+            return std::numeric_limits<std::int32_t>::max();
+        }
+        if (delta < std::numeric_limits<std::int32_t>::min()) {
+            return std::numeric_limits<std::int32_t>::min();
+        }
+        return static_cast<std::int32_t>(delta);
     }
     [[nodiscard]] constexpr bool empty() const noexcept {
         return right <= left || bottom <= top;

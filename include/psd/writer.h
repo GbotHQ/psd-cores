@@ -41,6 +41,9 @@ struct WriteOptions {
 /// is touched. On failure the stream receives no bytes and the path overload
 /// leaves an existing destination unchanged and creates no partial file.
 ///
+/// A model with group nesting deeper than kMaxLayerDepth is rejected with
+/// ErrorCode::UnsupportedFeature; flatten the tree first.
+///
 /// Optional writer observations (dropped preserved blocks, substituted name
 /// characters) are appended to `diagnostics`; the function never mutates the
 /// document. Errors carry the failing layer path or block key in the message.

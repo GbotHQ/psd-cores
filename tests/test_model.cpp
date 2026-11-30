@@ -50,3 +50,25 @@ PSD_TEST(result_and_diagnostics) {
              1U);
     CHECK(ctx, !diagnostics.hasErrors());
 }
+
+PSD_TEST(diagnostics_are_bounded) {
+    psd::Diagnostics diagnostics;
+    const std::string longText(2048, 'x');
+    constexpr std::size_t kAdded = psd::Diagnostics::kMaxItems + 500U;
+    for (std::size_t index = 0; index < kAdded; ++index) {
+        diagnostics.add(psd::Severity::Warning,
+                        psd::DiagnosticCode::MalformedBlock, longText, index,
+                        longText);
+    }
+    CHECK_EQ(ctx, diagnostics.size(), psd::Diagnostics::kMaxItems);
+    CHECK_EQ(ctx, diagnostics.suppressed(),
+             kAdded - psd::Diagnostics::kMaxItems);
+    REQUIRE(ctx, !diagnostics.items().empty());
+    const psd::Diagnostic& first = diagnostics.items().front();
+    CHECK(ctx, first.message.size() <=
+                   psd::Diagnostics::kMaxMessageBytes + 3U);
+    CHECK(ctx, first.layerPath.size() <=
+                   psd::Diagnostics::kMaxLayerPathBytes + 3U);
+    CHECK(ctx, first.message.ends_with("..."));
+    CHECK(ctx, first.layerPath.ends_with("..."));
+}

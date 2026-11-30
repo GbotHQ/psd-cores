@@ -839,6 +839,23 @@ struct Node {
     std::vector<Node*> stack;
     stack.push_back(&root);
 
+    // A flat record list can describe arbitrarily deep groups. The deepest
+    // open group is at stack.size()-1. Once that reaches kMaxLayerDepth, any
+    // child record would create depth kMaxLayerDepth+1, so records are
+    // flattened as siblings at the enclosing level instead. This keeps
+    // recursive tree conversion, Layer destruction, and the writer depth
+    // check inside the same bound. Names, channels, and masks are retained;
+    // only the nesting of the excess records is dropped.
+    std::vector<Node*> overflowGroups;
+    std::size_t flattenedGroups = 0;
+    std::size_t flattenedRecords = 0;
+    const auto atDepthLimit = [&stack] {
+        return stack.size() - 1U >= kMaxLayerDepth;
+    };
+    const auto flattenTarget = [&stack, &root]() -> Node* {
+        return stack.size() >= 2U ? stack[stack.size() - 2U] : &root;
+    };
+
     for (auto& record : info.records) {
         const bool closesGroup = record.divider == SectionDivider::OpenFolder ||
                                  record.divider == SectionDivider::ClosedFolder;
@@ -852,8 +869,20 @@ struct Node {
             node->layer->divider = SectionDivider::Bounding;
             node->layer->groupSection = makeGroupSection(record);
             Node* child = node.get();
-            stack.back()->children.push_back(std::move(node));
-            stack.push_back(child);
+            if (atDepthLimit()) {
+                flattenTarget()->children.push_back(std::move(node));
+                overflowGroups.push_back(child);
+                ++flattenedGroups;
+            } else {
+                stack.back()->children.push_back(std::move(node));
+                stack.push_back(child);
+            }
+            continue;
+        }
+        if (closesGroup && !overflowGroups.empty()) {
+            Node* node = overflowGroups.back();
+            mergeGroupRecord(*node->layer, record);
+            overflowGroups.pop_back();
             continue;
         }
         if (closesGroup && stack.size() > 1U) {
@@ -872,15 +901,35 @@ struct Node {
         }
         auto node = std::make_unique<Node>();
         node->layer = std::make_unique<Layer>(makeLayer(record));
-        stack.back()->children.push_back(std::move(node));
+        if (atDepthLimit()) {
+            flattenTarget()->children.push_back(std::move(node));
+            ++flattenedRecords;
+        } else {
+            stack.back()->children.push_back(std::move(node));
+        }
     }
 
+    if (flattenedGroups != 0U || flattenedRecords != 0U) {
+        diagnostics.add(
+            Severity::Warning, DiagnosticCode::LayerStructureRepaired,
+            std::to_string(flattenedGroups) + " group(s) and " +
+                std::to_string(flattenedRecords) +
+                " other record(s) nested deeper than " +
+                std::to_string(kMaxLayerDepth) +
+                " level(s) were flattened at the enclosing level");
+    }
     if (stack.size() > 1U) {
         diagnostics.add(
             Severity::Warning, DiagnosticCode::LayerStructureRepaired,
             std::to_string(stack.size() - 1U) +
                 " group(s) were not closed by a section divider; the tree was "
                 "kept with their existing children");
+    }
+    if (!overflowGroups.empty()) {
+        diagnostics.add(
+            Severity::Warning, DiagnosticCode::LayerStructureRepaired,
+            std::to_string(overflowGroups.size()) +
+                " flattened group(s) were not closed by a section divider");
     }
 
     std::vector<Layer> layers;
@@ -1202,9 +1251,10 @@ void parseLayerAndMask(Cursor& cursor, Document& document,
             0);
     }
 
+    // A negative layer count is the second transparency signal. It is only
+    // observable when the layer section exists.
     document.mergedTransparency =
-        active->count < 0 ||
-        document.header.channels > document.header.colorChannels();
+        document.mergedTransparency || active->count < 0;
 
     decodeLayerChannels(*active, header, options, budget,
                         document.diagnostics);
@@ -1290,6 +1340,10 @@ void parseLayerAndMask(Cursor& cursor, Document& document,
                          12);
     }
     document.header = header;
+    // The alpha/extra channels are a header property. Set the flag before the
+    // optional layer-and-mask section is parsed so an absent (zero-length)
+    // layer section cannot report a document with alpha as non-transparent.
+    document.mergedTransparency = header.channels > header.colorChannels();
     if (header.depth == 32U) {
         document.diagnostics.add(
             Severity::Info, DiagnosticCode::UnsupportedBitDepth,
@@ -1370,10 +1424,31 @@ Result<Document> read(const std::filesystem::path& path,
                             "file is too large address space", 0));
     }
     input.seekg(0, std::ios::beg);
-    std::vector<std::byte> buffer(static_cast<std::size_t>(size));
+    std::vector<std::byte> buffer;
+    try {
+        buffer.resize(static_cast<std::size_t>(size));
+    } catch (const std::bad_alloc&) {
+        return Result<Document>(Status::failure(
+            ErrorCode::MemoryBudgetExceeded,
+            "cannot allocate " + std::to_string(size) +
+                " bytes to read " + path.string(),
+            0));
+    } catch (const std::exception& error) {
+        return Result<Document>(Status::failure(
+            ErrorCode::IoError,
+            "cannot buffer " + std::to_string(size) + " bytes from " +
+                path.string() + ": " + error.what(),
+            0));
+    }
     if (!buffer.empty()) {
-        input.read(reinterpret_cast<char*>(buffer.data()),
-                   static_cast<std::streamsize>(buffer.size()));
+        try {
+            input.read(reinterpret_cast<char*>(buffer.data()),
+                       static_cast<std::streamsize>(buffer.size()));
+        } catch (const std::exception& error) {
+            return Result<Document>(Status::failure(
+                ErrorCode::IoError,
+                "failed to read " + path.string() + ": " + error.what(), 0));
+        }
         if (!input) {
             return Result<Document>(
                 Status::failure(ErrorCode::IoError,

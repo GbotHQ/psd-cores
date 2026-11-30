@@ -45,6 +45,8 @@ and output formats.
 | Writer unknown blocks | Resources, global additional-info, layer additional-info, blending ranges, and mask extras preserved; dropped blocks reported when `preserveUnknown` is false |
 | Writer destination safety | Full validation/encoding in memory; path writes use a same-directory temporary and rename, so failures leave the destination untouched |
 | Memory budget | Eager bounded decode; `ReadOptions::memoryBudget`, default 1 GiB |
+| Parser safety limits | `kMaxLayerDepth` 128 (deeper groups flattened with a diagnostic); diagnostics capped at 4096 items / 1 KiB message / 512-byte path; saturating `Rect` accessors |
+| Fuzzing | libFuzzer reader and writer round-trip targets under `fuzz/`; bounded campaign and minimized regressions (section 8.1) |
 
 `ReadOptions::decodeChannels` and `decodeComposite` let a caller skip pixel
 decode while keeping structure. Over-budget reads fail with
@@ -403,6 +405,103 @@ sidecars stay in the app.
 - Corpus licensing: do not vendor research-only or unclear-license PSDs; use
   generated fixtures where possible.
 
+### 8.1 Fuzzing and 0.1.0 hardening
+
+`fuzz/` contains libFuzzer targets; the normal test build does not link the
+fuzzer runtime (the CMake option is off by default and requires Clang):
+
+- `psd-fuzz-reader` parses arbitrary bytes three ways: full decode with a
+  64 MiB budget, structure-only (`decodeChannels`/`decodeComposite` off), and a
+  4 KiB budget. Every successful full parse is written back and re-read. The
+  target asserts that layer depth stays within `kMaxLayerDepth`, writer output
+  parses, the write/read model digest (headers, resources, unknown blocks,
+  layers, masks, channel bytes, composite) is unchanged, and a documented
+  unsupported depth conversion emits no output.
+- `psd-fuzz-writer` uses documents accepted by the reader and exercises the
+  option matrix: same-format round-trip with preserved unknowns and the
+  composite, the opposite PSD/PSB container with unknowns dropped and no
+  composite, plus a rejected depth conversion. Successful output must parse and
+  preserve the digest; failed writes must leave the stream empty.
+- `fuzz/generate_seeds.py` adds deterministic deep-nesting and extreme-rectangle
+  seeds that byte mutation rarely produces. `fuzz/psd.dict` carries PSD/PSB
+  structural tokens. `fuzz/run_campaign.sh` builds through heavygate and runs
+  both targets over `tests/fixtures` plus the generated seeds.
+
+Build and run:
+
+```sh
+cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DPSD_CORE_BUILD_TESTS=OFF -DPSD_CORE_BUILD_TOOLS=OFF \
+    -DPSD_CORE_BUILD_FUZZERS=ON \
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+heavygate --build -- cmake --build build-fuzz -j8
+
+# 180 s per target, one worker (PSD_FUZZ_SECONDS / PSD_FUZZ_JOBS override):
+PSD_FUZZ_SECONDS=180 fuzz/run_campaign.sh
+```
+
+The 0.1.0 bounded campaign used 120-180 s per target with `-timeout=10`,
+`-max_len=262144`, the fixture corpus plus generated seeds, and mutations. It
+executed 135,614 reader and 239,463 writer units in the final clean runs (2,465
+and 2,533 libFuzzer edge counters, 10,418 and 11,523 features) with no crashes,
+hangs, sanitizer reports, or OOM. A fresh-seed repeat at 120 s executed
+125,208 reader and 173,836 writer units (2,457 and 2,508 edge counters). This
+container reports a cgroup-inflated RSS to sanitizer_common, so campaigns use
+`-rss_limit_mb=0` plus
+`-malloc_limit_mb=512`; on a normal host set `PSD_FUZZ_RSS_LIMIT_MB=2048`.
+ASan/UBSan are enabled with `-fno-sanitize-recover=all`.
+
+Failures found and fixed in this slice:
+
+- RGB documents with extra (alpha) channels and a zero-length layer-and-mask
+  section reported `mergedTransparency=false`, so write/read changed the model.
+  The flag is now derived from the header before the optional layer section.
+- A non-group record inside the deepest allowed group was attached at
+  `kMaxLayerDepth + 1`. Reader flattening now caps both group and leaf records.
+- `Rect::width()/height()` used int32 subtraction; a record with INT32_MIN/MAX
+  corners was signed-overflow UB before validation. The accessors now compute
+  in int64 and saturate, so the parser rejects the rectangle.
+- Diagnostics were unbounded: a host file could attach one observation per
+  block and copy a long layer name into each. `Diagnostics` now retains at most
+  4096 items, truncates messages to 1 KiB and layer paths to 512 bytes, and
+  reports the dropped count through `suppressed()`.
+- The writer stores error paths per serialized record; those are capped to 512
+  bytes so a deep tree cannot multiply untrusted names without bound.
+- `kMaxLayerDepth` (128) is now a public model constant. The reader flattens
+  deeper groups/records with `LayerStructureRepaired`; the writer rejects a
+  programmatic model deeper than the limit with `UnsupportedFeature`.
+
+Regression coverage lives in `tests/test_fuzz_regressions.cpp` (deep nesting,
+depth-limit leaves, extreme rectangles, writer depth parity, alpha without a
+layer section), `tests/test_model.cpp` (diagnostics bounds), and a 341-byte
+reader artifact in `tests/fixtures/fuzz/` with its own SHA-256 manifest.
+
+Corpus validation uses the development tool (built by
+`PSD_CORE_BUILD_TOOLS`, on by default at top level):
+
+```sh
+heavygate --build -- cmake --build build -j8
+build/psd-core-validate --budget-mb 4096 --roundtrip <dir-or-file>...
+```
+
+At 0.1.0 all 36 PSD/PSB files in the Sunder/Mica/AnimeEffects/see-through
+checkouts read successfully with a 4 GiB budget, and all 36 reproduced the same
+model digest after a writer round-trip (0 unsupported, 0 mismatches).
+
+Known unsupported paths and explicit behavior:
+
+| Path | Reader | Writer |
+|---|---|---|
+| ZIP / ZIP-with-prediction channels | Channel left undecoded with `UnsupportedCompression`; structure and masks still read | `UnsupportedFeature` (cannot write undecoded data) |
+| 32-bit depth | Read; samples are native big-endian binary32 | `UnsupportedFeature` (`NotImplemented` for depth conversion) |
+| CMYK, Lab, Indexed, Duotone, Multichannel, bitmap depth 1 | `UnsupportedFeature` | `UnsupportedFeature` |
+| Group nesting > `kMaxLayerDepth` | Flattened at the enclosing level with `LayerStructureRepaired` | `UnsupportedFeature`; flatten the model |
+| 8<->16-bit or 32->8/16 sample conversion | n/a | `UnsupportedFeature`; no requantization |
+| Vector/user mask parameters | Preserved as raw mask `extra` bytes with `UnsupportedMaskParameters` | Preserved verbatim |
+| Missing composite | Null composite, `MissingComposite` diagnostic | `NotImplemented` unless `writeComposite=false` |
+| Writer memory | n/a; channels decode under the caller budget | Complete file buffered in memory before the destination is touched; no writer budget option in 0.1.0 |
+| Diagnostics overflow | Retained items capped; `suppressed()` reports the rest | Same cap in writer diagnostics |
+
 ## 9. Licensing
 
 **Decision:** BSD-2-Clause. It is GPLv3-compatible and permissive enough for
@@ -444,7 +543,8 @@ decision before 1.0.
   diagnostics; ASan/UBSan clean on the test suite; structure and raw/RLE pixel
   output cross-checked against psd-tools on 59 real consumer PSDs.
 - **Remaining P1:** lazy/streaming channels, ZIP/ZIP-prediction decode,
-  bitmap depth 1 and CMYK/Lab readers, fuzz targets, a fuzz corpus gate.
+  bitmap depth 1 and CMYK/Lab readers. Fuzz targets, regression tests, and a
+  bounded fuzz gate are in place (section 8.1).
 
 ### P2 — Writer and round-trip
 

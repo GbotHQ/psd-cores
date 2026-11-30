@@ -165,6 +165,23 @@ void writeLength(ByteWriter& out, std::size_t size, bool isPsb,
     }
 }
 
+/// Bound the stored error path. Layer names come from untrusted files and a
+/// deep tree multiplies them; diagnostics already cap the text they retain.
+[[nodiscard]] std::string truncatePath(std::string path) {
+    constexpr std::size_t kMaxPathBytes = 512U;
+    if (path.size() <= kMaxPathBytes) {
+        return path;
+    }
+    std::size_t end = kMaxPathBytes;
+    while (end > 0U &&
+           (static_cast<unsigned char>(path[end]) & 0xC0U) == 0x80U) {
+        --end;
+    }
+    path.resize(end);
+    path += "...";
+    return path;
+}
+
 [[nodiscard]] std::string keyText(const std::array<char, 4>& key) {
     std::string text = fourccOf(key);
     std::string escaped;
@@ -701,20 +718,26 @@ struct RecordRef {
 
 void flattenLayers(const std::vector<Layer>& layers,
                    const std::string& parentPath,
-                   std::vector<RecordRef>& out) {
+                   std::vector<RecordRef>& out, std::uint32_t depth) {
     for (const auto& layer : layers) {
+        if (depth > kMaxLayerDepth) {
+            fail(ErrorCode::UnsupportedFeature,
+                 "group nesting is deeper than the supported " +
+                     std::to_string(kMaxLayerDepth) +
+                     " levels; flatten the group tree before writing");
+        }
         std::string display = layer.displayName();
         if (display.empty()) {
             display = "<unnamed>";
         }
-        const std::string path =
-            parentPath.empty() ? display : parentPath + "/" + display;
+        const std::string path = truncatePath(
+            parentPath.empty() ? display : parentPath + "/" + display);
         if (layer.kind == LayerKind::Group) {
             out.push_back(RecordRef{
                 &layer,
                 layer.groupSection.has_value() ? &*layer.groupSection : nullptr,
                 true, path});
-            flattenLayers(layer.children, path, out);
+            flattenLayers(layer.children, path, out, depth + 1U);
             out.push_back(RecordRef{&layer, nullptr, false, path});
         } else {
             if (!layer.children.empty()) {
@@ -784,8 +807,11 @@ prepareRecord(const RecordRef& ref, const Settings& settings,
             sourceTags = &section->additionalInfo;
         } else {
             rect = layer->rect;
+            // Synthesize only the Pascal name. A luni block with this
+            // placeholder would outlive the closing record's empty unicode
+            // name and change the group's display name on read-back.
             name = "</Layer group>";
-            unicodeName = name;
+            unicodeName.clear();
             blendMode = {'n', 'o', 'r', 'm'};
         }
     } else {
@@ -1009,7 +1035,7 @@ void writeGlobalTags(const Document& document, const Settings& settings,
 buildLayerAndMask(const Document& document, const Settings& settings,
                   Diagnostics* diagnostics) {
     std::vector<RecordRef> records;
-    flattenLayers(document.layers, {}, records);
+    flattenLayers(document.layers, {}, records, 1U);
     if (records.size() >
         static_cast<std::size_t>(kMaxLayerRecords)) {
         fail(ErrorCode::UnsupportedFeature,

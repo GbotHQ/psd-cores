@@ -29,6 +29,10 @@ struct ReadOptions {
 
 /// Parse a PSD or PSB document from memory. The input must stay alive only for
 /// the duration of the call; decoded data is copied into the Document.
+///
+/// Group nesting deeper than kMaxLayerDepth is flattened at the enclosing
+/// level and reported through DiagnosticCode::LayerStructureRepaired; the
+/// reader never recurses without that bound.
 [[nodiscard]] Result<Document> read(std::span<const std::byte> bytes,
                                     const ReadOptions& options = {});
 

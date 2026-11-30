@@ -569,6 +569,44 @@ PSD_TEST(writer_group_without_bounding_record) {
     CHECK_EQ(ctx, resultGroup.children[0].name, std::string("Child"));
 }
 
+PSD_TEST(writer_group_placeholder_does_not_change_display_name) {
+    psd::Document document = grayDocument(2, 2, 8);
+    document.mergedTransparency = false;
+
+    psd::Layer group;
+    group.psdId = 70;
+    group.name = "Plain group";
+    // No unicodeName: the synthesized bounding record must not inject a luni
+    // placeholder that would override the closing record's Pascal name.
+    group.kind = psd::LayerKind::Group;
+    psd::Layer child;
+    child.psdId = 71;
+    child.name = "Child";
+    child.unicodeName = "Child";
+    child.rect = psd::Rect{0, 0, 1, 1};
+    child.kind = psd::LayerKind::Pixel;
+    child.channels.push_back(makeChannel(0, 1, 1, 8, bytesOf({9})));
+    group.children.push_back(child);
+    document.layers.push_back(group);
+
+    psd::WriteOptions options;
+    options.version = 1;
+    options.writeComposite = false;
+    const auto readBack = writeThenRead(ctx, document, options);
+    REQUIRE(ctx, readBack.has_value());
+    REQUIRE(ctx, readBack->layers.size() == 1U);
+    const auto& resultGroup = readBack->layers[0];
+    CHECK_EQ(ctx, resultGroup.name, std::string("Plain group"));
+    CHECK(ctx, resultGroup.unicodeName.empty());
+    CHECK_EQ(ctx, resultGroup.displayName(), std::string("Plain group"));
+    REQUIRE(ctx, resultGroup.groupSection.has_value());
+    CHECK_EQ(ctx, resultGroup.groupSection->name,
+             std::string("</Layer group>"));
+    CHECK(ctx, resultGroup.groupSection->unicodeName.empty());
+    REQUIRE(ctx, resultGroup.children.size() == 1U);
+    CHECK_EQ(ctx, resultGroup.children[0].name, std::string("Child"));
+}
+
 PSD_TEST(writer_caller_composite_is_used_verbatim) {
     psd::Document document = grayDocument(2, 1, 8);
     psd::Layer layer;

@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace psd {
 namespace {
@@ -27,6 +28,21 @@ namespace {
             << 8U) |
            static_cast<std::uint32_t>(
                std::to_integer<std::uint8_t>(data[3]));
+}
+
+[[nodiscard]] std::string truncateUtf8(std::string_view text,
+                                       std::size_t limit) {
+    if (text.size() <= limit) {
+        return std::string(text);
+    }
+    std::size_t end = limit;
+    while (end > 0U &&
+           (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) {
+        --end;
+    }
+    std::string result(text.substr(0U, end));
+    result += "...";
+    return result;
 }
 
 } // namespace
@@ -120,13 +136,17 @@ const char* diagnosticCodeName(DiagnosticCode code) noexcept {
 
 void Diagnostics::add(Severity severity, DiagnosticCode code,
                       std::string message, std::uint64_t offset,
-                      std::string layerPath) {
+                      std::string_view layerPath) {
+    if (items_.size() >= kMaxItems) {
+        ++suppressed_;
+        return;
+    }
     Diagnostic diagnostic;
     diagnostic.severity = severity;
     diagnostic.code = code;
-    diagnostic.message = std::move(message);
+    diagnostic.message = truncateUtf8(message, kMaxMessageBytes);
     diagnostic.offset = offset;
-    diagnostic.layerPath = std::move(layerPath);
+    diagnostic.layerPath = truncateUtf8(layerPath, kMaxLayerPathBytes);
     items_.push_back(std::move(diagnostic));
 }
 

@@ -1,0 +1,10 @@
+{
+  "files": [
+    {
+      "bytes": 341,
+      "file": "alpha_empty_layer_section.psd",
+      "sha256": "ef812bd5b674c20694a7bfc53773948286421b0568c983919d9ff1dc6798d799"
+    }
+  ],
+  "generator": "libFuzzer campaign (fuzz/run_campaign.sh)"
+}

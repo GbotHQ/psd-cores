@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace psd {
@@ -55,8 +56,17 @@ struct Diagnostic {
 
 class Diagnostics {
 public:
+    /// Hostile files can produce one observation per block. Diagnostics are
+    /// observations rather than document data, so they are bounded: at most
+    /// this many items are retained, messages are capped at
+    /// kMaxMessageBytes, and layer paths at kMaxLayerPathBytes. Further
+    /// observations are counted in suppressed().
+    static constexpr std::size_t kMaxItems = 4096U;
+    static constexpr std::size_t kMaxMessageBytes = 1024U;
+    static constexpr std::size_t kMaxLayerPathBytes = 512U;
+
     void add(Severity severity, DiagnosticCode code, std::string message,
-             std::uint64_t offset = 0, std::string layerPath = {});
+             std::uint64_t offset = 0, std::string_view layerPath = {});
 
     [[nodiscard]] const std::vector<Diagnostic>& items() const noexcept {
         return items_;
@@ -64,12 +74,17 @@ public:
     [[nodiscard]] bool empty() const noexcept { return items_.empty(); }
     [[nodiscard]] std::size_t size() const noexcept { return items_.size(); }
     [[nodiscard]] bool hasErrors() const noexcept;
+    /// Observations dropped after the item limit was reached.
+    [[nodiscard]] std::size_t suppressed() const noexcept {
+        return suppressed_;
+    }
 
     [[nodiscard]] std::size_t count(Severity severity) const noexcept;
     [[nodiscard]] std::size_t count(DiagnosticCode code) const noexcept;
 
 private:
     std::vector<Diagnostic> items_;
+    std::size_t suppressed_ = 0;
 };
 
 } // namespace psd
