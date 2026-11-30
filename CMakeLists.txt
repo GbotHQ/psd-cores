@@ -6,6 +6,15 @@ project(psd-core
     DESCRIPTION "Neutral PSD/PSB reader and writer"
     LANGUAGES CXX)
 
+# Optional local compile cache. Isolated agent build trees and repeated clean
+# builds reuse identical translation units; a checkout without ccache builds
+# normally.
+find_program(CCACHE_PROGRAM ccache)
+if(CCACHE_PROGRAM)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+    set(CMAKE_C_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
+endif()
+
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(PSD_CORE_TOP_LEVEL ON)
 else()
@@ -71,7 +80,8 @@ if(PSD_CORE_BUILD_TESTS)
         tests/test_reader_structure.cpp
         tests/test_reader_pixels.cpp
         tests/test_reader_errors.cpp
-        tests/test_writer.cpp)
+        tests/test_writer.cpp
+        tests/test_writer_roundtrip.cpp)
     target_link_libraries(psd-core-tests PRIVATE psd-core)
     target_compile_features(psd-core-tests PRIVATE cxx_std_20)
     target_compile_definitions(psd-core-tests PRIVATE

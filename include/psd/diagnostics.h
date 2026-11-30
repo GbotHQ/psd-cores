@@ -31,6 +31,10 @@ enum class DiagnosticCode : std::uint16_t {
     MemoryBudget,
     TrailingBytes,
     DuplicateLayerInfo,
+    /// A block was not written because preserveUnknown is false.
+    PreservationDropped,
+    /// A name character had no MacRoman representation and was replaced.
+    UnrepresentableText,
 };
 
 [[nodiscard]] const char* severityName(Severity severity) noexcept;

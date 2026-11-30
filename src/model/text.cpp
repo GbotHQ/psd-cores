@@ -4,6 +4,7 @@
 #include "model/macroman_table.h"
 
 #include <cstdint>
+#include <string_view>
 
 namespace psd::detail {
 namespace {
@@ -15,6 +16,81 @@ namespace {
          << 8U) |
         static_cast<std::uint16_t>(
             std::to_integer<std::uint8_t>(bytes[index + 1])));
+}
+
+struct Utf8Unit {
+    char32_t codePoint = 0xFFFDU;
+    std::size_t length = 1;
+    bool valid = false;
+};
+
+[[nodiscard]] bool isContinuation(unsigned char value) noexcept {
+    return (value & 0xC0U) == 0x80U;
+}
+
+/// Decode one UTF-8 unit. Invalid sequences consume a single byte and decode
+/// to U+FFFD so that surrounding text is preserved.
+[[nodiscard]] Utf8Unit decodeUtf8(std::string_view text,
+                                  std::size_t index) noexcept {
+    const auto first = static_cast<unsigned char>(text[index]);
+    if (first < 0x80U) {
+        return {static_cast<char32_t>(first), 1, true};
+    }
+    if (first >= 0xC2U && first <= 0xDFU) {
+        if (index + 1U < text.size()) {
+            const auto second =
+                static_cast<unsigned char>(text[index + 1U]);
+            if (isContinuation(second)) {
+                const char32_t codePoint =
+                    (static_cast<char32_t>(first & 0x1FU) << 6U) |
+                    static_cast<char32_t>(second & 0x3FU);
+                return {codePoint, 2, true};
+            }
+        }
+        return {};
+    }
+    if (first >= 0xE0U && first <= 0xEFU) {
+        if (index + 2U < text.size()) {
+            const auto second =
+                static_cast<unsigned char>(text[index + 1U]);
+            const auto third =
+                static_cast<unsigned char>(text[index + 2U]);
+            if (isContinuation(second) && isContinuation(third)) {
+                const char32_t codePoint =
+                    (static_cast<char32_t>(first & 0x0FU) << 12U) |
+                    (static_cast<char32_t>(second & 0x3FU) << 6U) |
+                    static_cast<char32_t>(third & 0x3FU);
+                if (codePoint >= 0x800U && codePoint <= 0xFFFFU &&
+                    (codePoint < 0xD800U || codePoint > 0xDFFFU)) {
+                    return {codePoint, 3, true};
+                }
+            }
+        }
+        return {};
+    }
+    if (first >= 0xF0U && first <= 0xF4U) {
+        if (index + 3U < text.size()) {
+            const auto second =
+                static_cast<unsigned char>(text[index + 1U]);
+            const auto third =
+                static_cast<unsigned char>(text[index + 2U]);
+            const auto fourth =
+                static_cast<unsigned char>(text[index + 3U]);
+            if (isContinuation(second) && isContinuation(third) &&
+                isContinuation(fourth)) {
+                const char32_t codePoint =
+                    (static_cast<char32_t>(first & 0x07U) << 18U) |
+                    (static_cast<char32_t>(second & 0x3FU) << 12U) |
+                    (static_cast<char32_t>(third & 0x3FU) << 6U) |
+                    static_cast<char32_t>(fourth & 0x3FU);
+                if (codePoint >= 0x10000U && codePoint <= 0x10FFFFU) {
+                    return {codePoint, 4, true};
+                }
+            }
+        }
+        return {};
+    }
+    return {};
 }
 
 } // namespace
@@ -92,6 +168,76 @@ std::string utf16BeToUtf8(std::span<const std::byte> bytes, bool* clean) {
         *clean = valid;
     }
     return out;
+}
+
+std::string utf8ToMacRoman(std::string_view text, bool* lossy) {
+    std::string out;
+    out.reserve(text.size());
+    bool allMapped = true;
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const Utf8Unit unit = decodeUtf8(text, index);
+        index += unit.length;
+        if (!unit.valid) {
+            allMapped = false;
+        }
+        const char32_t codePoint = unit.codePoint;
+        if (codePoint <= 0x7FU) {
+            out.push_back(static_cast<char>(codePoint));
+            continue;
+        }
+        bool mapped = false;
+        for (std::size_t high = 0; high < 128U; ++high) {
+            if (kMacRomanHigh[high] == codePoint) {
+                out.push_back(static_cast<char>(0x80U + high));
+                mapped = true;
+                break;
+            }
+        }
+        if (!mapped) {
+            out.push_back('?');
+            allMapped = false;
+        }
+    }
+    if (lossy != nullptr) {
+        *lossy = !allMapped;
+    }
+    return out;
+}
+
+Utf16Text utf8ToUtf16Be(std::string_view text) {
+    Utf16Text result;
+    result.bytes.reserve(text.size() * 2U);
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const Utf8Unit unit = decodeUtf8(text, index);
+        index += unit.length;
+        if (!unit.valid) {
+            result.clean = false;
+        }
+        const char32_t codePoint = unit.codePoint;
+        if (codePoint <= 0xFFFFU) {
+            result.bytes.push_back(
+                static_cast<std::byte>((codePoint >> 8U) & 0xFFU));
+            result.bytes.push_back(
+                static_cast<std::byte>(codePoint & 0xFFU));
+            ++result.codeUnits;
+        } else {
+            const char32_t adjusted = codePoint - 0x10000U;
+            const auto high = static_cast<std::uint16_t>(
+                0xD800U + ((adjusted >> 10U) & 0x3FFU));
+            const auto low = static_cast<std::uint16_t>(
+                0xDC00U + (adjusted & 0x3FFU));
+            result.bytes.push_back(
+                static_cast<std::byte>((high >> 8U) & 0xFFU));
+            result.bytes.push_back(static_cast<std::byte>(high & 0xFFU));
+            result.bytes.push_back(
+                static_cast<std::byte>((low >> 8U) & 0xFFU));
+            result.bytes.push_back(static_cast<std::byte>(low & 0xFFU));
+            result.codeUnits += 2U;
+        }
+    }
+    return result;
 }
 
 } // namespace psd::detail

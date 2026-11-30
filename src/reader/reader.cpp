@@ -465,9 +465,6 @@ void readTaggedBlocks(Cursor& cursor, const Header& header, bool global,
                         "bytes, not interpreted",
                         maskCursor.offset(), path);
     }
-    if ((maskLength % 2U) != 0U) {
-        extra.skip(1, "mask block padding");
-    }
     return mask;
 }
 
@@ -540,9 +537,6 @@ void readTaggedBlocks(Cursor& cursor, const Header& header, bool global,
             extra.sub(blendingLength, "layer blending ranges data");
         record.blendingRanges.assign(blending.current(),
                                      blending.current() + blending.remaining());
-        if ((blendingLength % 2U) != 0U) {
-            extra.skip(1, "blending ranges padding");
-        }
     }
 
     record.name = readPascalName(extra, 4U, extra.offset(), path);
@@ -1152,9 +1146,6 @@ void parseLayerAndMask(Cursor& cursor, Document& document,
             section.bytes(globalMaskLength, "global layer mask data");
         document.globalLayerMaskInfo.assign(globalMask.begin(),
                                             globalMask.end());
-        if ((globalMaskLength % 2U) != 0U) {
-            section.skip(1, "global layer mask padding");
-        }
     }
 
     readTaggedBlocks(section, header, true, document.globalAdditionalInfo,

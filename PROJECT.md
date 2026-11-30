@@ -1,7 +1,6 @@
 # psd-cores — shared PSD reader/writer
 
-**Status:** P0 complete; first P1 reader slice implemented (0.1.0). Writer is a
-deliberate `NotImplemented` placeholder.  
+**Status:** P0 complete; P1 reader slice and P2 writer implemented (0.1.0).  
 **Repository:** `~/dev/psd-cores`  
 **Library/package:** `psd-core` (`psd-core::psd-core`)  
 **License:** BSD-2-Clause (see `LICENSE`, SPDX headers in every source file).  
@@ -41,8 +40,10 @@ and output formats.
 | Layer masks | `-2` and `-3` rects/flags; mask parameters preserved as raw bytes |
 | Unknown additional-info/resource blocks | Preserved byte-for-byte with diagnostics where interpretation is skipped |
 | Image resources, ICC (1039), resolution (1005) | Read; all blocks exposed |
-| Merged composite | Read for raw/RLE 8/16/32-bit |
-| Writer | `NotImplemented`; no destination is touched |
+| Merged composite | Read for raw/RLE 8/16/32-bit; written from caller-supplied data |
+| Writer | PSD/PSB RGB and grayscale, 8/16-bit, pixel layers, groups, masks, IDs/names, blend/opacity/fill/clipping/flags, raw and RLE channels; 32-bit, CMYK/Lab, ZIP, and sample-depth conversion fail explicitly |
+| Writer unknown blocks | Resources, global additional-info, layer additional-info, blending ranges, and mask extras preserved; dropped blocks reported when `preserveUnknown` is false |
+| Writer destination safety | Full validation/encoding in memory; path writes use a same-directory temporary and rename, so failures leave the destination untouched |
 | Memory budget | Eager bounded decode; `ReadOptions::memoryBudget`, default 1 GiB |
 
 `ReadOptions::decodeChannels` and `decodeComposite` let a caller skip pixel
@@ -58,6 +59,40 @@ Development validation also parsed the 59 PSDs present in the consumer
 checkouts (Sunder/Mica/AnimeEffects/see-through). Layer tree structure matched
 psd-tools exactly, and every decoded raw/RLE channel had the same FNV-1a hash;
 the only extra channels exposed were the zero-area channels on group records.
+
+### 1.2 Writer (P2)
+
+The writer serializes the neutral model back to PSD or PSB:
+
+| Feature | P2 |
+|---|---|
+| Formats | PSD v1 and PSB v2 |
+| Color modes | RGB and grayscale |
+| Depths | 8 and 16-bit; sample conversion is not performed |
+| Layers | Pixel layers, nested groups (open/closed section records), IDs, Unicode names, visibility flags, opacity, fill opacity, blend fourcc, clipping |
+| Masks | `-2`/`-3` rectangles and flags; mask parameter bytes preserved |
+| Channels | Raw and RLE for layers and the merged composite |
+| Unknown data | Image resources, global/layer additional-info blocks, blending ranges, mask extras, color-mode data, and global layer mask data preserved byte-for-byte |
+| Composite | Caller-supplied `Document::composite`; a missing composite fails with `NotImplemented` unless `writeComposite` is false |
+| Explicit failures | 32-bit depth, CMYK/Lab, ZIP/ZIP-prediction channels, missing/undecoded channel data, inconsistent masks/rectangles, and depth conversion |
+
+16-bit layer records are written in an `Lr16` global additional-info block;
+8-bit records stay in the layer info section. Layer IDs, names, fill opacity,
+and section dividers are regenerated from model fields; interpreted source
+blocks are not duplicated. Unknown blocks are emitted verbatim when
+`preserveUnknown` is true and reported through `Diagnostics` when omitted.
+Path writes serialize fully before creating a same-directory temporary and
+renaming it, so a failed write does not create a partial destination.
+
+The writer round-trip suite reads every supported fixture (`gray8_1x1`,
+`gray8_rle`, `rgb8_raw`, `rgb8_rle` PSD/PSB, `gray16_raw.psb`,
+`rgb16_rle`, `rgb16_lr16`, `rgba8_rle`, `resources`) and compares headers,
+layer trees, IDs/names/groups/masks, decoded channel bytes, resources, and the
+composite. Unsupportable fixtures are asserted to fail with an explicit code
+and no output bytes. Authoring-time validation also opened every supported
+round-trip output, plus 8↔16-bit PSD/PSB conversions, with psd-tools 1.26.0;
+layer trees, layer pixels, composite planes, and preserved resources matched
+the source fixtures (only the expected unknown-key warnings were logged).
 
 ## 2. Non-negotiable rules
 
@@ -217,8 +252,8 @@ struct ReadOptions {
 };
 
 struct WriteOptions {
-  uint16_t depth = 8;
-  uint16_t version = 1;         // 2 for PSB
+  uint16_t depth = 0;           // 0 = document depth; no requantization
+  uint16_t version = 1;         // 1 = PSD, 2 = PSB
   bool preserveUnknown = true;
   bool writeComposite = true;
 };
@@ -234,9 +269,10 @@ struct Image {
 
 Result<Document> read(std::span<const std::byte> bytes, const ReadOptions&);
 Result<Document> read(const std::filesystem::path&, const ReadOptions&);
-Result<void> write(const Document&, const WriteOptions&, std::ostream&);
+Result<void> write(const Document&, const WriteOptions&, std::ostream&,
+                   Diagnostics* = nullptr);
 Result<void> write(const Document&, const WriteOptions&,
-                   const std::filesystem::path&);
+                   const std::filesystem::path&, Diagnostics* = nullptr);
 
 } // namespace psd
 ```

@@ -110,6 +110,10 @@ const char* diagnosticCodeName(DiagnosticCode code) noexcept {
         return "trailing-bytes";
     case DiagnosticCode::DuplicateLayerInfo:
         return "duplicate-layer-info";
+    case DiagnosticCode::PreservationDropped:
+        return "preservation-dropped";
+    case DiagnosticCode::UnrepresentableText:
+        return "unrepresentable-text";
     }
     return "unknown";
 }
