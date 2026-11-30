@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "fixture_util.h"
+#include "psd/psd.h"
+#include "test_harness.h"
+
+#include <cstdint>
+#include <string>
+
+using psdtest::requireDocument;
+
+PSD_TEST(model_primitives) {
+    psd::Rect rect{2, 3, 6, 9};
+    CHECK_EQ(ctx, rect.width(), 6);
+    CHECK_EQ(ctx, rect.height(), 4);
+    CHECK(ctx, !rect.empty());
+    psd::Rect empty{5, 5, 5, 5};
+    CHECK(ctx, empty.empty());
+
+    psd::Header header;
+    header.colorMode = static_cast<std::uint16_t>(psd::ColorMode::RGB);
+    CHECK_EQ(ctx, header.colorChannels(), 3);
+    header.colorMode = static_cast<std::uint16_t>(psd::ColorMode::Grayscale);
+    CHECK_EQ(ctx, header.colorChannels(), 1);
+    header.colorMode = static_cast<std::uint16_t>(psd::ColorMode::CMYK);
+    CHECK_EQ(ctx, header.colorChannels(), 4);
+
+    CHECK_EQ(ctx, std::string("norm"),
+             psd::fourccToString(std::array<char, 4>{'n', 'o', 'r', 'm'}));
+    CHECK_EQ(ctx, std::string("0.1.0"), std::string(psd::versionString()));
+    CHECK_EQ(ctx, std::string("truncated"),
+             std::string(psd::errorCodeName(psd::ErrorCode::Truncated)));
+}
+
+PSD_TEST(result_and_diagnostics) {
+    auto failure = psd::read(std::span<const std::byte>());
+    CHECK(ctx, !failure.ok());
+    CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::Truncated),
+             static_cast<int>(failure.status().code));
+    CHECK(ctx, !failure.status().message.empty());
+
+    psd::Diagnostics diagnostics;
+    CHECK(ctx, diagnostics.empty());
+    diagnostics.add(psd::Severity::Warning,
+                    psd::DiagnosticCode::UnsupportedCompression, "zip");
+    diagnostics.add(psd::Severity::Info, psd::DiagnosticCode::None, "note");
+    CHECK_EQ(ctx, diagnostics.size(), 2U);
+    CHECK_EQ(ctx, diagnostics.count(psd::Severity::Warning), 1U);
+    CHECK_EQ(ctx,
+             diagnostics.count(psd::DiagnosticCode::UnsupportedCompression),
+             1U);
+    CHECK(ctx, !diagnostics.hasErrors());
+}

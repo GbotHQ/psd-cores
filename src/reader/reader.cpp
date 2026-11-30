@@ -1,0 +1,1395 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "psd/reader.h"
+
+#include "codecs/channel_codec.h"
+#include "model/text.h"
+#include "psd/version.h"
+#include "reader/byte_reader.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <new>
+#include <exception>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace psd {
+namespace {
+
+using detail::byteToU8;
+using detail::checkedMul;
+using detail::Cursor;
+using detail::ParseError;
+
+constexpr std::uint32_t kMaxDimension = 300000U;
+constexpr std::uint16_t kMaxChannels = 56U;
+
+[[nodiscard]] bool fourccEquals(const std::array<char, 4>& code,
+                                std::string_view text) {
+    if (text.size() != 4U) {
+        return false;
+    }
+    for (std::size_t i = 0; i < 4U; ++i) {
+        if (code[i] != text[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool isTagSignature(const std::array<char, 4>& code) {
+    return fourccEquals(code, "8BIM") || fourccEquals(code, "8B64");
+}
+
+[[nodiscard]] bool isResourceSignature(const std::array<char, 4>& code) {
+    return fourccEquals(code, "8BIM") || fourccEquals(code, "MeSa") ||
+           fourccEquals(code, "AgHg") || fourccEquals(code, "PHUT") ||
+           fourccEquals(code, "DCSR");
+}
+
+[[nodiscard]] bool isBigKey(const std::array<char, 4>& key) {
+    static constexpr std::array<std::string_view, 21> kBigKeys = {
+        "cinf", "Mtrn", "artd", "lnk2", "Mt32", "pths", "Lr32",
+        "lnkE", "lnk3", "FXid", "Lr16", "LMsk", "Alph", "FMsk",
+        "FELS", "FEid", "extd", "Layr", "PxSD", "Mt16", "extn",
+    };
+    for (const auto text : kBigKeys) {
+        if (fourccEquals(key, text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::uint64_t readLength(Cursor& cursor, bool isPsb,
+                                       std::string_view what) {
+    return isPsb ? cursor.u64(what) : cursor.u32(what);
+}
+
+[[nodiscard]] std::string layerPath(std::uint32_t index,
+                                    const std::string& unicodeName,
+                                    const std::string& name) {
+    std::string path = "layer[" + std::to_string(index) + "]";
+    const std::string& display = unicodeName.empty() ? name : unicodeName;
+    if (!display.empty()) {
+        path += " \"";
+        path += display;
+        path += "\"";
+    }
+    return path;
+}
+
+class Budget {
+public:
+    explicit Budget(std::uint64_t limit) : limit_(limit) {}
+
+    void charge(std::uint64_t amount, std::uint64_t offset,
+                const std::string& scope) {
+        if (amount > limit_ - used_) {
+            throw ParseError(
+                ErrorCode::MemoryBudgetExceeded,
+                "decoded channel data exceeds the memory budget (" +
+                    std::to_string(used_) + " + " + std::to_string(amount) +
+                    " > " + std::to_string(limit_) + " bytes) for " + scope,
+                offset);
+        }
+        used_ += amount;
+    }
+
+private:
+    std::uint64_t limit_;
+    std::uint64_t used_ = 0;
+};
+
+[[nodiscard]] std::string readPascalName(Cursor& cursor,
+                                         std::size_t alignment,
+                                         std::uint64_t offset,
+                                         const std::string& path) {
+    const std::uint8_t length = cursor.u8("Pascal string length");
+    const auto raw = cursor.bytes(length, "Pascal string");
+    std::string result = detail::macRomanToUtf8(raw);
+    const std::size_t consumed = 1U + length;
+    const std::size_t padding = (alignment - (consumed % alignment)) % alignment;
+    if (cursor.remaining() < padding) {
+        throw ParseError(ErrorCode::Truncated,
+                         "Pascal string padding is truncated", offset);
+    }
+    cursor.skip(padding, "Pascal string padding");
+    (void)path;
+    return result;
+}
+
+struct ChannelSpec {
+    std::int16_t id = 0;
+    std::uint64_t length = 0;
+};
+
+struct ChannelBlob {
+    std::int16_t id = 0;
+    std::uint64_t length = 0;
+    std::uint16_t compression = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t payloadOffset = 0;
+    std::span<const std::byte> payload;
+};
+
+struct RawRecord {
+    Rect rect;
+    std::vector<ChannelSpec> channelSpecs;
+    std::array<char, 4> blendMode{{'n', 'o', 'r', 'm'}};
+    std::uint8_t opacity = 255;
+    std::uint8_t clipping = 0;
+    std::uint8_t flags = 0;
+    std::optional<Mask> mask;
+    std::vector<std::byte> blendingRanges;
+    std::string name;
+    std::string unicodeName;
+    std::vector<AdditionalInfo> tags;
+    std::int32_t layerId = -1;
+    std::uint8_t fillOpacity = 255;
+    bool hasFillOpacity = false;
+    SectionDivider divider = SectionDivider::None;
+    LayerKind kind = LayerKind::Unknown;
+    std::uint64_t recordOffset = 0;
+    std::uint32_t index = 0;
+    std::vector<ChannelBlob> blobs;
+    std::vector<Channel> channels;
+};
+
+struct FlatLayerInfo {
+    bool present = false;
+    std::int16_t count = 0;
+    std::vector<RawRecord> records;
+};
+
+[[nodiscard]] bool hasTag(const RawRecord& record, std::string_view key) {
+    for (const auto& tag : record.tags) {
+        if (fourccEquals(tag.key, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] LayerKind classify(const RawRecord& record) {
+    if (record.divider == SectionDivider::OpenFolder ||
+        record.divider == SectionDivider::ClosedFolder ||
+        record.divider == SectionDivider::Bounding) {
+        return LayerKind::Group;
+    }
+    if (hasTag(record, "TySh") || hasTag(record, "TyLr")) {
+        return LayerKind::Text;
+    }
+    if (hasTag(record, "SoLd") || hasTag(record, "PlLd") ||
+        hasTag(record, "SoLE")) {
+        return LayerKind::SmartObject;
+    }
+    static constexpr std::array<std::string_view, 3> kFillKeys = {
+        "SoCo", "GdFl", "PtFl"};
+    for (const auto key : kFillKeys) {
+        if (hasTag(record, key)) {
+            return LayerKind::Fill;
+        }
+    }
+    static constexpr std::array<std::string_view, 22> kAdjustmentKeys = {
+        "brit", "levl", "curv", "expA", "vibA", "hue ", "hue2", "blnc",
+        "blwh", "phfl", "mixr", "clrL", "nvrt", "post", "thrs", "grdm",
+        "selc", "Chnl", "CgEd", "Adjs", "vstk", "vibA"};
+    for (const auto key : kAdjustmentKeys) {
+        if (hasTag(record, key)) {
+            return LayerKind::Adjustment;
+        }
+    }
+    if (!record.channelSpecs.empty()) {
+        return LayerKind::Pixel;
+    }
+    return LayerKind::Unknown;
+}
+
+void readSemantics(RawRecord& record, Diagnostics& diagnostics) {
+    const std::string path =
+        layerPath(record.index, record.unicodeName, record.name);
+    bool hasSectionBlend = false;
+    std::array<char, 4> sectionBlend{{'n', 'o', 'r', 'm'}};
+    for (const auto& tag : record.tags) {
+        if (fourccEquals(tag.key, "luni")) {
+            if (tag.data.size() < 4U) {
+                diagnostics.add(Severity::Warning,
+                                DiagnosticCode::MalformedBlock,
+                                "luni block is shorter than its 4-byte length",
+                                tag.offset, path);
+                continue;
+            }
+            const std::uint32_t characterCount =
+                (static_cast<std::uint32_t>(byteToU8(tag.data[0])) << 24U) |
+                (static_cast<std::uint32_t>(byteToU8(tag.data[1])) << 16U) |
+                (static_cast<std::uint32_t>(byteToU8(tag.data[2])) << 8U) |
+                static_cast<std::uint32_t>(byteToU8(tag.data[3]));
+            const std::uint64_t byteCount =
+                static_cast<std::uint64_t>(characterCount) * 2U;
+            if (byteCount > tag.data.size() - 4U) {
+                diagnostics.add(Severity::Warning,
+                                DiagnosticCode::TruncatedBlock,
+                                "luni block claims " +
+                                    std::to_string(characterCount) +
+                                    " characters but is too short",
+                                tag.offset, path);
+            }
+            const std::size_t available = static_cast<std::size_t>(
+                std::min<std::uint64_t>(byteCount, tag.data.size() - 4U));
+            bool clean = true;
+            record.unicodeName = detail::utf16BeToUtf8(
+                std::span<const std::byte>(tag.data.data() + 4U, available),
+                &clean);
+            if (!clean) {
+                diagnostics.add(Severity::Warning,
+                                DiagnosticCode::InvalidValue,
+                                "layer name contains an unpaired UTF-16 "
+                                "surrogate or a trailing byte",
+                                tag.offset, path);
+            }
+        } else if (fourccEquals(tag.key, "lyid")) {
+            if (tag.data.size() >= 4U) {
+                record.layerId = static_cast<std::int32_t>(
+                    (static_cast<std::uint32_t>(byteToU8(tag.data[0])) << 24U) |
+                    (static_cast<std::uint32_t>(byteToU8(tag.data[1])) << 16U) |
+                    (static_cast<std::uint32_t>(byteToU8(tag.data[2])) << 8U) |
+                    static_cast<std::uint32_t>(byteToU8(tag.data[3])));
+            } else {
+                diagnostics.add(Severity::Warning,
+                                DiagnosticCode::MalformedBlock,
+                                "lyid block is shorter than 4 bytes",
+                                tag.offset, path);
+            }
+        } else if (fourccEquals(tag.key, "lsct") ||
+                   fourccEquals(tag.key, "lsdk")) {
+            if (tag.data.size() >= 4U) {
+                const std::uint32_t type =
+                    (static_cast<std::uint32_t>(byteToU8(tag.data[0])) << 24U) |
+                    (static_cast<std::uint32_t>(byteToU8(tag.data[1])) << 16U) |
+                    (static_cast<std::uint32_t>(byteToU8(tag.data[2])) << 8U) |
+                    static_cast<std::uint32_t>(byteToU8(tag.data[3]));
+                if (type <= 3U) {
+                    record.divider = static_cast<SectionDivider>(type);
+                } else {
+                    diagnostics.add(
+                        Severity::Warning, DiagnosticCode::UnknownSectionDivider,
+                        "unknown section divider type " + std::to_string(type),
+                        tag.offset, path);
+                }
+                if (tag.data.size() >= 12U) {
+                    bool signatureOk = true;
+                    for (std::size_t i = 0; i < 4U; ++i) {
+                        if (tag.data[4U + i] !=
+                            static_cast<std::byte>("8BIM"[i])) {
+                            signatureOk = false;
+                            break;
+                        }
+                    }
+                    if (signatureOk) {
+                        for (std::size_t i = 0; i < 4U; ++i) {
+                            sectionBlend[i] =
+                                static_cast<char>(byteToU8(tag.data[8U + i]));
+                        }
+                        hasSectionBlend = true;
+                    } else {
+                        diagnostics.add(
+                            Severity::Warning,
+                            DiagnosticCode::MalformedBlock,
+                            "section divider blend signature is not 8BIM",
+                            tag.offset, path);
+                    }
+                }
+            } else {
+                diagnostics.add(Severity::Warning,
+                                DiagnosticCode::MalformedBlock,
+                                "section divider block is shorter than 4 bytes",
+                                tag.offset, path);
+            }
+        } else if (fourccEquals(tag.key, "iOpa")) {
+            if (!tag.data.empty()) {
+                record.fillOpacity = byteToU8(tag.data[0]);
+                record.hasFillOpacity = true;
+            }
+        }
+    }
+    if (record.divider != SectionDivider::None && hasSectionBlend) {
+        // Group blend modes are authoritative in the lsct/lsdk block; the
+        // enclosing layer record often carries 'norm'.
+        record.blendMode = sectionBlend;
+    }
+    record.kind = classify(record);
+}
+
+void readTaggedBlocks(Cursor& cursor, const Header& header, bool global,
+                      std::vector<AdditionalInfo>& out, Diagnostics& diagnostics,
+                      std::uint64_t offset, const std::string& path) {
+    while (!cursor.empty()) {
+        if (cursor.remaining() < 8U) {
+            if (cursor.remaining() <= 3U) {
+                cursor.skip(cursor.remaining(), "tagged block padding");
+                break;
+            }
+            diagnostics.add(Severity::Warning, DiagnosticCode::TrailingBytes,
+                            "trailing bytes at the end of a tagged block list",
+                            cursor.offset(), path);
+            cursor.skip(cursor.remaining(), "trailing tagged block bytes");
+            break;
+        }
+        const auto peek = cursor.peekFourcc();
+        if (!isTagSignature(peek)) {
+            bool allZero = true;
+            for (std::size_t i = 0; i < cursor.remaining(); ++i) {
+                if (byteToU8(cursor.current()[i]) != 0U) {
+                    allZero = false;
+                    break;
+                }
+            }
+            if (!allZero) {
+                diagnostics.add(
+                    Severity::Warning, DiagnosticCode::MalformedBlock,
+                    "invalid additional-info signature; skipped the remaining "
+                    "bytes of the block",
+                    cursor.offset(), path);
+            }
+            cursor.skip(cursor.remaining(), "trailing tagged block bytes");
+            break;
+        }
+
+        AdditionalInfo info;
+        info.offset = cursor.offset();
+        info.signature = cursor.fourcc("additional-info signature");
+        info.key = cursor.fourcc("additional-info key");
+        // 64-bit lengths are used by PSB for the keys Adobe lists, matching
+        // the 8B64 convention; other blocks keep a 32-bit length.
+        const bool wideLength = header.isPsb() && isBigKey(info.key);
+        const std::uint64_t length =
+            wideLength ? cursor.u64("additional-info length")
+                       : cursor.u32("additional-info length");
+        if (length > cursor.remaining()) {
+            throw ParseError(ErrorCode::Truncated,
+                             "additional-info block claims " +
+                                 std::to_string(length) + " bytes, only " +
+                                 std::to_string(cursor.remaining()) +
+                                 " remain",
+                             info.offset);
+        }
+        info.dataOffset = cursor.offset();
+        const auto data = cursor.bytes(length, "additional-info data");
+        info.data.assign(data.begin(), data.end());
+        out.push_back(std::move(info));
+
+        if (global) {
+            const std::size_t padding =
+                static_cast<std::size_t>((4U - (length % 4U)) % 4U);
+            if (cursor.remaining() < padding) {
+                throw ParseError(ErrorCode::Truncated,
+                                 "global additional-info padding is truncated",
+                                 cursor.offset());
+            }
+            cursor.skip(padding, "global additional-info padding");
+        } else if ((length % 2U) != 0U && !cursor.empty()) {
+            // The format pads layer additional-info blocks to an even size.
+            // Some writers omit the pad, so accept a following signature in
+            // place of a pad byte.
+            const auto next = cursor.peekFourcc();
+            if (byteToU8(cursor.current()[0]) == 0U) {
+                cursor.skip(1, "layer additional-info padding");
+            } else if (!isTagSignature(next)) {
+                diagnostics.add(Severity::Warning,
+                                DiagnosticCode::InvalidValue,
+                                "non-zero padding after an odd-length "
+                                "additional-info block",
+                                cursor.offset(), path);
+                cursor.skip(1, "layer additional-info padding");
+            }
+        }
+    }
+    (void)offset;
+}
+
+[[nodiscard]] Mask readMask(Cursor& extra, std::uint64_t maskLength,
+                            bool hasRealMaskChannel, Diagnostics& diagnostics,
+                            const std::string& path) {
+    if (maskLength < 18U) {
+        throw ParseError(ErrorCode::Malformed,
+                         "layer mask block is shorter than 18 bytes",
+                         extra.offset());
+    }
+    Cursor maskCursor = extra.sub(static_cast<std::size_t>(maskLength),
+                                  "layer mask data");
+    Mask mask;
+    mask.rect.top = maskCursor.i32("mask top");
+    mask.rect.left = maskCursor.i32("mask left");
+    mask.rect.bottom = maskCursor.i32("mask bottom");
+    mask.rect.right = maskCursor.i32("mask right");
+    if (mask.rect.width() < 0 || mask.rect.height() < 0) {
+        throw ParseError(ErrorCode::Malformed,
+                         "layer mask rectangle has negative dimensions",
+                         maskCursor.offset());
+    }
+    mask.defaultColor = maskCursor.u8("mask default color");
+    mask.flags = maskCursor.u8("mask flags");
+    if (hasRealMaskChannel && maskLength >= 36U) {
+        mask.hasReal = true;
+        mask.realFlags = maskCursor.u8("real mask flags");
+        mask.realUserBackground = maskCursor.u8("real mask background");
+        mask.realRect.top = maskCursor.i32("real mask top");
+        mask.realRect.left = maskCursor.i32("real mask left");
+        mask.realRect.bottom = maskCursor.i32("real mask bottom");
+        mask.realRect.right = maskCursor.i32("real mask right");
+        if (mask.realRect.width() < 0 || mask.realRect.height() < 0) {
+            throw ParseError(ErrorCode::Malformed,
+                             "real mask rectangle has negative dimensions",
+                             maskCursor.offset());
+        }
+    }
+    if (!maskCursor.empty()) {
+        const auto rest = maskCursor.bytes(maskCursor.remaining(),
+                                           "mask parameter data");
+        mask.extra.assign(rest.begin(), rest.end());
+    }
+    if ((mask.flags & 0x10U) != 0U) {
+        diagnostics.add(Severity::Warning,
+                        DiagnosticCode::UnsupportedMaskParameters,
+                        "vector/user mask parameters are preserved as raw "
+                        "bytes, not interpreted",
+                        maskCursor.offset(), path);
+    }
+    if ((maskLength % 2U) != 0U) {
+        extra.skip(1, "mask block padding");
+    }
+    return mask;
+}
+
+[[nodiscard]] RawRecord parseLayerRecord(Cursor& cursor, const Header& header,
+                                         Diagnostics& diagnostics,
+                                         std::uint32_t index) {
+    RawRecord record;
+    record.index = index;
+    record.recordOffset = cursor.offset();
+    record.rect.top = cursor.i32("layer top");
+    record.rect.left = cursor.i32("layer left");
+    record.rect.bottom = cursor.i32("layer bottom");
+    record.rect.right = cursor.i32("layer right");
+    if (record.rect.width() < 0 || record.rect.height() < 0 ||
+        static_cast<std::uint32_t>(record.rect.width()) > kMaxDimension ||
+        static_cast<std::uint32_t>(record.rect.height()) > kMaxDimension) {
+        throw ParseError(ErrorCode::Malformed,
+                         "layer rectangle is negative or larger than the PSD/PSB "
+                         "maximum",
+                         record.recordOffset);
+    }
+
+    const std::uint16_t channelCount = cursor.u16("layer channel count");
+    const std::size_t minimumChannelInfoSize = header.isPsb() ? 10U : 6U;
+    if (channelCount >
+        cursor.remaining() / minimumChannelInfoSize) {
+        throw ParseError(ErrorCode::Truncated,
+                         "layer channel table is truncated", cursor.offset());
+    }
+    record.channelSpecs.reserve(channelCount);
+    for (std::uint16_t i = 0; i < channelCount; ++i) {
+        ChannelSpec spec;
+        spec.id = cursor.i16("layer channel id");
+        spec.length = readLength(cursor, header.isPsb(), "layer channel length");
+        record.channelSpecs.push_back(spec);
+    }
+
+    const auto blendSignature = cursor.fourcc("blend mode signature");
+    if (!fourccEquals(blendSignature, "8BIM")) {
+        throw ParseError(ErrorCode::Malformed,
+                         "layer blend mode signature is not 8BIM",
+                         cursor.offset() - 4U);
+    }
+    record.blendMode = cursor.fourcc("blend mode key");
+    record.opacity = cursor.u8("layer opacity");
+    record.clipping = cursor.u8("layer clipping");
+    record.flags = cursor.u8("layer flags");
+    (void)cursor.u8("layer filler");
+
+    const std::uint32_t extraLength = cursor.u32("layer extra data length");
+    Cursor extra = cursor.sub(extraLength, "layer extra data");
+    const std::string path = layerPath(index, record.unicodeName, record.name);
+
+    const std::uint32_t maskLength = extra.u32("layer mask length");
+    bool hasRealMaskChannel = false;
+    for (const auto& spec : record.channelSpecs) {
+        if (spec.id == -3) {
+            hasRealMaskChannel = true;
+        }
+    }
+    if (maskLength != 0U) {
+        record.mask = readMask(extra, maskLength, hasRealMaskChannel,
+                               diagnostics, path);
+    }
+
+    const std::uint32_t blendingLength =
+        extra.u32("layer blending ranges length");
+    {
+        Cursor blending =
+            extra.sub(blendingLength, "layer blending ranges data");
+        record.blendingRanges.assign(blending.current(),
+                                     blending.current() + blending.remaining());
+        if ((blendingLength % 2U) != 0U) {
+            extra.skip(1, "blending ranges padding");
+        }
+    }
+
+    record.name = readPascalName(extra, 4U, extra.offset(), path);
+    readTaggedBlocks(extra, header, false, record.tags, diagnostics,
+                     extra.offset(), path);
+    if (!extra.empty()) {
+        if (extra.remaining() <= 3U) {
+            extra.skip(extra.remaining(), "layer extra padding");
+        } else {
+            diagnostics.add(Severity::Warning, DiagnosticCode::TrailingBytes,
+                            "trailing bytes at the end of a layer record",
+                            extra.offset(), path);
+            extra.skip(extra.remaining(), "layer extra trailing bytes");
+        }
+    }
+
+    readSemantics(record, diagnostics);
+    return record;
+}
+
+[[nodiscard]] FlatLayerInfo parseLayerInfo(Cursor& outer,
+                                           const Header& header,
+                                           Diagnostics& diagnostics,
+                                           bool withLengthPrefix) {
+    FlatLayerInfo info;
+    Cursor body;
+    if (withLengthPrefix) {
+        const std::uint64_t length =
+            readLength(outer, header.isPsb(), "layer info length");
+        info.present = length != 0U;
+        body = outer.sub(static_cast<std::size_t>(length), "layer info");
+        if (length == 0U) {
+            return info;
+        }
+    } else {
+        // Lr16/Lr32 tagged blocks carry the LayerInfo body without the
+        // outer length field.
+        body = outer;
+        outer.skip(outer.remaining(), "layer info block");
+        info.present = body.remaining() != 0U;
+        if (body.empty()) {
+            return info;
+        }
+    }
+    if (body.remaining() < 2U) {
+        throw ParseError(ErrorCode::Malformed, "layer info is too short",
+                         body.offset());
+    }
+    info.count = body.i16("layer count");
+    const std::int64_t count = info.count;
+    const std::uint64_t layerCount =
+        count < 0 ? static_cast<std::uint64_t>(-count)
+                  : static_cast<std::uint64_t>(count);
+    const std::uint64_t minimumRecordSize = 18U;
+    const std::uint64_t maxRecords =
+        static_cast<std::uint64_t>(body.remaining()) / minimumRecordSize + 1U;
+    info.records.reserve(static_cast<std::size_t>(
+        std::min<std::uint64_t>(layerCount, maxRecords)));
+    for (std::uint64_t i = 0; i < layerCount; ++i) {
+        info.records.push_back(parseLayerRecord(
+            body, header, diagnostics, static_cast<std::uint32_t>(i)));
+    }
+
+    for (auto& record : info.records) {
+        record.blobs.reserve(record.channelSpecs.size());
+        for (const auto& spec : record.channelSpecs) {
+            if (spec.length > body.remaining()) {
+                throw ParseError(
+                    ErrorCode::Truncated,
+                    "layer channel data claims " + std::to_string(spec.length) +
+                        " bytes, only " + std::to_string(body.remaining()) +
+                        " remain in the layer info section",
+                    body.offset());
+            }
+            Cursor channel = body.sub(static_cast<std::size_t>(spec.length),
+                                      "layer channel data");
+            if (spec.length < 2U) {
+                throw ParseError(
+                    ErrorCode::Truncated,
+                    "layer channel data is shorter than the compression field",
+                    channel.offset());
+            }
+            ChannelBlob blob;
+            blob.id = spec.id;
+            blob.length = spec.length;
+            blob.offset = channel.offset();
+            blob.compression = channel.u16("layer channel compression");
+            blob.payloadOffset = channel.offset();
+            blob.payload = channel.bytes(channel.remaining(),
+                                         "layer channel payload");
+            record.blobs.push_back(blob);
+        }
+    }
+
+    if (!body.empty()) {
+        bool allZero = true;
+        for (std::size_t i = 0; i < body.remaining(); ++i) {
+            if (byteToU8(body.current()[i]) != 0U) {
+                allZero = false;
+                break;
+            }
+        }
+        if (!allZero || body.remaining() > 3U) {
+            diagnostics.add(Severity::Warning, DiagnosticCode::TrailingBytes,
+                            "unparsed bytes at the end of the layer info "
+                            "section",
+                            body.offset());
+        }
+        body.skip(body.remaining(), "layer info trailing bytes");
+    }
+    return info;
+}
+
+struct Dimensions {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+[[nodiscard]] Dimensions channelDimensions(const RawRecord& record,
+                                           std::int16_t channelId) {
+    if (channelId == -2) {
+        if (record.mask.has_value()) {
+            const Rect& rect = record.mask->rect;
+            if (rect.width() > 0 && rect.height() > 0) {
+                return {static_cast<std::uint32_t>(rect.width()),
+                        static_cast<std::uint32_t>(rect.height())};
+            }
+        }
+        return {};
+    }
+    if (channelId == -3) {
+        if (record.mask.has_value() && record.mask->hasReal) {
+            const Rect& rect = record.mask->realRect;
+            if (rect.width() > 0 && rect.height() > 0) {
+                return {static_cast<std::uint32_t>(rect.width()),
+                        static_cast<std::uint32_t>(rect.height())};
+            }
+        }
+        return {};
+    }
+    if (record.rect.width() > 0 && record.rect.height() > 0) {
+        return {static_cast<std::uint32_t>(record.rect.width()),
+                static_cast<std::uint32_t>(record.rect.height())};
+    }
+    return {};
+}
+
+[[nodiscard]] std::shared_ptr<const ChannelData>
+makeChannelData(std::uint32_t width, std::uint32_t height,
+                std::uint16_t depth, std::vector<std::byte> bytes) {
+    auto data = std::make_shared<ChannelData>();
+    data->width = width;
+    data->height = height;
+    data->depth = depth;
+    data->bytes = std::move(bytes);
+    return data;
+}
+
+void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
+                         const ReadOptions& options, Budget& budget,
+                         Diagnostics& diagnostics) {
+    for (auto& record : info.records) {
+        const std::string path =
+            layerPath(record.index, record.unicodeName, record.name);
+        record.channels.reserve(record.blobs.size());
+        for (const auto& blob : record.blobs) {
+            Channel channel;
+            channel.id = blob.id;
+            channel.compression = blob.compression;
+            channel.depth = header.depth;
+            channel.dataLength = blob.length;
+            if (options.decodeChannels) {
+                if (blob.compression == 0U || blob.compression == 1U) {
+                    const Dimensions dimensions =
+                        channelDimensions(record, blob.id);
+                    const std::uint64_t expected = detail::decodedChannelBytes(
+                        dimensions.width, dimensions.height, header.depth,
+                        blob.offset);
+                    budget.charge(expected, blob.offset, path);
+                    bool trailing = false;
+                    std::vector<std::byte> bytes;
+                    if (blob.compression == 0U) {
+                        bytes = detail::decodeRawChannel(
+                            blob.payload, dimensions.width, dimensions.height,
+                            header.depth, blob.payloadOffset, &trailing);
+                    } else {
+                        bytes = detail::decodeRleChannel(
+                            blob.payload, dimensions.width, dimensions.height,
+                            header.depth, header.isPsb(), blob.payloadOffset,
+                            &trailing);
+                    }
+                    if (trailing) {
+                        diagnostics.add(
+                            Severity::Warning, DiagnosticCode::TrailingBytes,
+                            "trailing bytes after a decoded layer channel",
+                            blob.payloadOffset, path);
+                    }
+                    channel.data = makeChannelData(
+                        dimensions.width, dimensions.height, header.depth,
+                        std::move(bytes));
+                } else {
+                    diagnostics.add(
+                        Severity::Warning,
+                        DiagnosticCode::UnsupportedCompression,
+                        std::string("layer channel ") +
+                            std::to_string(blob.id) + " uses " +
+                            compressionName(
+                                static_cast<Compression>(blob.compression)) +
+                            " compression, which this release does not decode",
+                        blob.offset, path);
+                }
+            }
+            record.channels.push_back(std::move(channel));
+        }
+    }
+}
+
+[[nodiscard]] Layer makeLayer(RawRecord& record) {
+    Layer layer;
+    layer.psdId = record.layerId;
+    layer.name = std::move(record.name);
+    layer.unicodeName = std::move(record.unicodeName);
+    layer.rect = record.rect;
+    layer.kind = record.kind;
+    layer.channels = std::move(record.channels);
+    layer.mask = std::move(record.mask);
+    layer.blendMode = record.blendMode;
+    layer.opacity = record.opacity;
+    layer.fillOpacity = record.fillOpacity;
+    layer.clipping = record.clipping;
+    layer.flags = record.flags;
+    layer.blendingRanges = std::move(record.blendingRanges);
+    layer.additionalInfo = std::move(record.tags);
+    layer.serializedIndex = static_cast<std::int32_t>(record.index);
+    layer.divider = record.divider;
+    return layer;
+}
+
+[[nodiscard]] GroupSection makeGroupSection(RawRecord& record) {
+    GroupSection section;
+    section.rect = record.rect;
+    section.name = std::move(record.name);
+    section.unicodeName = std::move(record.unicodeName);
+    section.channels = std::move(record.channels);
+    section.mask = std::move(record.mask);
+    section.blendMode = record.blendMode;
+    section.opacity = record.opacity;
+    section.fillOpacity = record.fillOpacity;
+    section.clipping = record.clipping;
+    section.flags = record.flags;
+    section.blendingRanges = std::move(record.blendingRanges);
+    section.additionalInfo = std::move(record.tags);
+    section.serializedIndex = static_cast<std::int32_t>(record.index);
+    return section;
+}
+
+void mergeGroupRecord(Layer& group, RawRecord& record) {
+    if (!record.name.empty()) {
+        group.name = std::move(record.name);
+    }
+    if (!record.unicodeName.empty()) {
+        group.unicodeName = std::move(record.unicodeName);
+    } else if (group.unicodeName.empty()) {
+        group.unicodeName.clear();
+    }
+    if (record.layerId >= 0) {
+        group.psdId = record.layerId;
+    }
+    group.kind = LayerKind::Group;
+    group.blendMode = record.blendMode;
+    group.opacity = record.opacity;
+    group.fillOpacity = record.fillOpacity;
+    group.clipping = record.clipping;
+    group.flags = record.flags;
+    group.channels = std::move(record.channels);
+    group.mask = std::move(record.mask);
+    group.blendingRanges = std::move(record.blendingRanges);
+    group.additionalInfo = std::move(record.tags);
+    group.serializedIndex = static_cast<std::int32_t>(record.index);
+    group.divider = record.divider;
+}
+
+struct Node {
+    std::unique_ptr<Layer> layer;
+    std::vector<std::unique_ptr<Node>> children;
+};
+
+[[nodiscard]] Layer takeNode(Node& node) {
+    Layer layer = std::move(*node.layer);
+    layer.children.reserve(node.children.size());
+    for (auto& child : node.children) {
+        layer.children.push_back(takeNode(*child));
+    }
+    return layer;
+}
+
+[[nodiscard]] std::vector<Layer> buildLayerTree(FlatLayerInfo& info,
+                                                Diagnostics& diagnostics) {
+    Node root;
+    std::vector<Node*> stack;
+    stack.push_back(&root);
+
+    for (auto& record : info.records) {
+        const bool closesGroup = record.divider == SectionDivider::OpenFolder ||
+                                 record.divider == SectionDivider::ClosedFolder;
+        if (record.divider == SectionDivider::Bounding) {
+            auto node = std::make_unique<Node>();
+            node->layer = std::make_unique<Layer>();
+            node->layer->kind = LayerKind::Group;
+            node->layer->rect = record.rect;
+            node->layer->serializedIndex =
+                static_cast<std::int32_t>(record.index);
+            node->layer->divider = SectionDivider::Bounding;
+            node->layer->groupSection = makeGroupSection(record);
+            Node* child = node.get();
+            stack.back()->children.push_back(std::move(node));
+            stack.push_back(child);
+            continue;
+        }
+        if (closesGroup && stack.size() > 1U) {
+            Node* node = stack.back();
+            mergeGroupRecord(*node->layer, record);
+            stack.pop_back();
+            continue;
+        }
+        if (closesGroup) {
+            diagnostics.add(
+                Severity::Warning, DiagnosticCode::LayerStructureRepaired,
+                "section divider closes a group that was never opened; the "
+                "record is kept as a group leaf",
+                record.recordOffset,
+                layerPath(record.index, record.unicodeName, record.name));
+        }
+        auto node = std::make_unique<Node>();
+        node->layer = std::make_unique<Layer>(makeLayer(record));
+        stack.back()->children.push_back(std::move(node));
+    }
+
+    if (stack.size() > 1U) {
+        diagnostics.add(
+            Severity::Warning, DiagnosticCode::LayerStructureRepaired,
+            std::to_string(stack.size() - 1U) +
+                " group(s) were not closed by a section divider; the tree was "
+                "kept with their existing children");
+    }
+
+    std::vector<Layer> layers;
+    layers.reserve(root.children.size());
+    for (auto& child : root.children) {
+        layers.push_back(takeNode(*child));
+    }
+    return layers;
+}
+
+void parseResolution(const ResourceBlock& block, Document& document) {
+    if (block.data.size() < 16U) {
+        document.diagnostics.add(Severity::Warning,
+                                 DiagnosticCode::MalformedBlock,
+                                 "resolution resource is shorter than 16 bytes",
+                                 0);
+        return;
+    }
+    Cursor cursor(std::span<const std::byte>(block.data));
+    const std::int32_t horizontal = cursor.i32("horizontal resolution");
+    const std::uint16_t horizontalUnit = cursor.u16("horizontal unit");
+    const std::uint16_t widthUnit = cursor.u16("width unit");
+    const std::int32_t vertical = cursor.i32("vertical resolution");
+    const std::uint16_t verticalUnit = cursor.u16("vertical unit");
+    const std::uint16_t heightUnit = cursor.u16("height unit");
+    Resolution resolution;
+    resolution.horizontal = static_cast<double>(horizontal) / 65536.0;
+    resolution.vertical = static_cast<double>(vertical) / 65536.0;
+    resolution.horizontalUnit = horizontalUnit;
+    resolution.verticalUnit = verticalUnit;
+    resolution.widthUnit = widthUnit;
+    resolution.heightUnit = heightUnit;
+    document.resolution = resolution;
+}
+
+void parseResources(Cursor& cursor, Document& document) {
+    const std::uint32_t length = cursor.u32("image resources length");
+    Cursor section = cursor.sub(length, "image resources");
+    while (!section.empty()) {
+        if (section.remaining() < 8U) {
+            if (section.remaining() <= 3U) {
+                section.skip(section.remaining(), "resource padding");
+                break;
+            }
+            document.diagnostics.add(
+                Severity::Warning, DiagnosticCode::TrailingBytes,
+                "trailing bytes at the end of the image resources section",
+                section.offset());
+            section.skip(section.remaining(), "resource trailing bytes");
+            break;
+        }
+        const auto peek = section.peekFourcc();
+        if (!isResourceSignature(peek)) {
+            bool allZero = true;
+            for (std::size_t i = 0; i < section.remaining(); ++i) {
+                if (byteToU8(section.current()[i]) != 0U) {
+                    allZero = false;
+                    break;
+                }
+            }
+            if (!allZero) {
+                document.diagnostics.add(
+                    Severity::Warning, DiagnosticCode::MalformedBlock,
+                    "invalid image resource signature; skipped the rest of the "
+                    "resources section",
+                    section.offset());
+            }
+            section.skip(section.remaining(), "resource trailing bytes");
+            break;
+        }
+        ResourceBlock block;
+        block.signature = section.fourcc("resource signature");
+        block.id = section.u16("resource id");
+        block.name =
+            readPascalName(section, 2U, section.offset(), "image resource");
+        const std::uint32_t dataLength = section.u32("resource data length");
+        if (dataLength > section.remaining()) {
+            throw ParseError(ErrorCode::Truncated,
+                             "image resource claims " +
+                                 std::to_string(dataLength) + " bytes, only " +
+                                 std::to_string(section.remaining()) +
+                                 " remain",
+                             section.offset());
+        }
+        const auto data = section.bytes(dataLength, "resource data");
+        block.data.assign(data.begin(), data.end());
+        if ((dataLength % 2U) != 0U) {
+            section.skip(1, "resource data padding");
+        }
+        if (block.id == 1005U) {
+            parseResolution(block, document);
+        }
+        document.imageResources.push_back(std::move(block));
+    }
+}
+
+[[nodiscard]] std::vector<std::int16_t>
+compositeChannelIds(const Header& header) {
+    const std::uint16_t base = header.colorChannels();
+    std::vector<std::int16_t> ids;
+    ids.reserve(header.channels);
+    for (std::uint16_t i = 0; i < header.channels; ++i) {
+        if (i < base) {
+            ids.push_back(static_cast<std::int16_t>(i));
+        } else if (i == base) {
+            ids.push_back(-1);
+        } else {
+            ids.push_back(static_cast<std::int16_t>(i));
+        }
+    }
+    return ids;
+}
+
+[[nodiscard]] std::shared_ptr<ImageData>
+parseComposite(Cursor& cursor, const Header& header,
+               const ReadOptions& options, Budget& budget,
+               Diagnostics& diagnostics) {
+    if (!options.decodeComposite) {
+        return nullptr;
+    }
+    if (cursor.empty()) {
+        diagnostics.add(Severity::Info, DiagnosticCode::MissingComposite,
+                        "file has no merged image data section");
+        return nullptr;
+    }
+    if (cursor.remaining() < 2U) {
+        diagnostics.add(Severity::Warning, DiagnosticCode::MissingComposite,
+                        "merged image data section is truncated; composite "
+                        "was not decoded",
+                        cursor.offset());
+        cursor.skip(cursor.remaining(), "truncated composite");
+        return nullptr;
+    }
+
+    const std::uint64_t startOffset = cursor.offset();
+    const std::uint16_t compression = cursor.u16("image data compression");
+    auto image = std::make_shared<ImageData>();
+    image->compression = compression;
+    const auto ids = compositeChannelIds(header);
+    image->channels.reserve(ids.size());
+    for (const std::int16_t id : ids) {
+        Channel channel;
+        channel.id = id;
+        channel.compression = compression;
+        channel.depth = header.depth;
+        image->channels.push_back(channel);
+    }
+
+    const std::uint64_t planeBytes = detail::decodedChannelBytes(
+        header.width, header.height, header.depth, startOffset);
+
+    if (compression == 0U) {
+        for (std::size_t i = 0; i < image->channels.size(); ++i) {
+            Channel& channel = image->channels[i];
+            const std::string scope = "composite channel " +
+                                      std::to_string(channel.id);
+            budget.charge(planeBytes, cursor.offset(), scope);
+            if (cursor.remaining() < planeBytes) {
+                throw ParseError(
+                    ErrorCode::Truncated,
+                    "merged image data ends inside channel " +
+                        std::to_string(channel.id) + " (" +
+                        std::to_string(cursor.remaining()) + " bytes available, " +
+                        std::to_string(planeBytes) + " needed)",
+                    cursor.offset());
+            }
+            const auto payload =
+                cursor.bytes(static_cast<std::size_t>(planeBytes),
+                             "merged raw channel");
+            channel.data = makeChannelData(
+                header.width, header.height, header.depth,
+                std::vector<std::byte>(payload.begin(), payload.end()));
+        }
+    } else if (compression == 1U) {
+        const std::uint64_t rows =
+            checkedMul(header.height, header.channels, startOffset,
+                       "merged RLE row count");
+        const std::uint64_t countEntrySize = header.isPsb() ? 4U : 2U;
+        if (rows > cursor.remaining() / countEntrySize) {
+            throw ParseError(ErrorCode::Truncated,
+                             "merged RLE row-count table is truncated",
+                             cursor.offset());
+        }
+        budget.charge(rows * countEntrySize, cursor.offset(),
+                      "merged RLE row-count table");
+        const auto allCounts = detail::readRleCounts(
+            cursor, static_cast<std::uint32_t>(rows), header.isPsb(),
+            startOffset);
+        std::size_t countOffset = 0;
+        for (auto& channel : image->channels) {
+            const std::string scope =
+                "composite channel " + std::to_string(channel.id);
+            budget.charge(planeBytes, cursor.offset(), scope);
+            const std::span<const std::uint32_t> counts(
+                allCounts.data() + countOffset, header.height);
+            countOffset += header.height;
+            // The row-data cursor is shared by every channel, so "unconsumed"
+            // here is the next channel's data, not trailing bytes.
+            auto bytes = detail::decodeRleRows(
+                cursor, counts, header.width, header.depth, cursor.offset(),
+                nullptr);
+            channel.data = makeChannelData(
+                header.width, header.height, header.depth, std::move(bytes));
+        }
+    } else {
+        for (const auto& channel : image->channels) {
+            diagnostics.add(
+                Severity::Warning, DiagnosticCode::UnsupportedCompression,
+                std::string("merged composite channel ") +
+                    std::to_string(channel.id) + " uses " +
+                    compressionName(static_cast<Compression>(compression)) +
+                    " compression, which this release does not decode",
+                startOffset);
+        }
+        // The composite is the last section. Its per-channel payload lengths
+        // are not independently addressable for ZIP, so nothing more is read.
+        cursor.skip(cursor.remaining(), "undecoded composite data");
+    }
+
+    if (!cursor.empty()) {
+        bool allZero = true;
+        for (std::size_t i = 0; i < cursor.remaining(); ++i) {
+            if (byteToU8(cursor.current()[i]) != 0U) {
+                allZero = false;
+                break;
+            }
+        }
+        diagnostics.add(allZero ? Severity::Info : Severity::Warning,
+                        DiagnosticCode::TrailingBytes,
+                        std::to_string(cursor.remaining()) +
+                            (allZero ? " zero padding bytes"
+                                     : " unparsed bytes") +
+                            " after the merged image data",
+                        cursor.offset());
+        cursor.skip(cursor.remaining(), "trailing image data");
+    }
+    return image;
+}
+
+void parseLayerAndMask(Cursor& cursor, Document& document,
+                       const ReadOptions& options, Budget& budget) {
+    const Header& header = document.header;
+    const std::uint64_t length =
+        readLength(cursor, header.isPsb(), "layer and mask section length");
+    if (length == 0U) {
+        return;
+    }
+    Cursor section =
+        cursor.sub(static_cast<std::size_t>(length), "layer and mask section");
+
+    FlatLayerInfo mainInfo =
+        parseLayerInfo(section, header, document.diagnostics, true);
+
+    if (!section.empty() && !isTagSignature(section.peekFourcc())) {
+        const std::uint32_t globalMaskLength =
+            section.u32("global layer mask length");
+        if (globalMaskLength > section.remaining()) {
+            throw ParseError(ErrorCode::Truncated,
+                             "global layer mask data is truncated",
+                             section.offset());
+        }
+        const auto globalMask =
+            section.bytes(globalMaskLength, "global layer mask data");
+        document.globalLayerMaskInfo.assign(globalMask.begin(),
+                                            globalMask.end());
+        if ((globalMaskLength % 2U) != 0U) {
+            section.skip(1, "global layer mask padding");
+        }
+    }
+
+    readTaggedBlocks(section, header, true, document.globalAdditionalInfo,
+                     document.diagnostics, section.offset(), {});
+    if (!section.empty()) {
+        document.diagnostics.add(
+            Severity::Warning, DiagnosticCode::TrailingBytes,
+            "trailing bytes at the end of the layer and mask section",
+            section.offset());
+        section.skip(section.remaining(), "layer and mask trailing bytes");
+    }
+
+    FlatLayerInfo taggedInfo;
+    bool haveTaggedInfo = false;
+    for (const std::string_view key : {"Lr16", "Lr32"}) {
+        for (const auto& tag : document.globalAdditionalInfo) {
+            if (!fourccEquals(tag.key, key)) {
+                continue;
+            }
+            Cursor tagCursor(std::span<const std::byte>(tag.data),
+                             tag.dataOffset);
+            FlatLayerInfo parsed = parseLayerInfo(
+                tagCursor, header, document.diagnostics, false);
+            if (!tagCursor.empty()) {
+                document.diagnostics.add(
+                    Severity::Warning, DiagnosticCode::TrailingBytes,
+                    "trailing bytes after the " + std::string(key) +
+                        " layer info block",
+                    tagCursor.offset());
+            }
+            if (haveTaggedInfo) {
+                document.diagnostics.add(
+                    Severity::Warning, DiagnosticCode::DuplicateLayerInfo,
+                    "both Lr16 and Lr32 layer info blocks are present; the "
+                    "first one is used",
+                    tag.offset);
+            } else {
+                taggedInfo = std::move(parsed);
+                haveTaggedInfo = true;
+            }
+            break;
+        }
+        if (haveTaggedInfo) {
+            break;
+        }
+    }
+
+    FlatLayerInfo* active = haveTaggedInfo ? &taggedInfo : &mainInfo;
+    if (haveTaggedInfo && !mainInfo.records.empty()) {
+        document.diagnostics.add(
+            Severity::Info, DiagnosticCode::DuplicateLayerInfo,
+            "layer records exist both in the layer info section and in the "
+            "Lr16/Lr32 block; the tagged block is used",
+            0);
+    }
+
+    document.mergedTransparency =
+        active->count < 0 ||
+        document.header.channels > document.header.colorChannels();
+
+    decodeLayerChannels(*active, header, options, budget,
+                        document.diagnostics);
+    document.layers = buildLayerTree(*active, document.diagnostics);
+}
+
+[[nodiscard]] Document readDocument(std::span<const std::byte> bytes,
+                                    const ReadOptions& options) {
+    Document document;
+    Cursor cursor(bytes);
+    if (bytes.size() < 26U) {
+        throw ParseError(ErrorCode::Truncated,
+                         "file is smaller than the 26-byte PSD header",
+                         cursor.offset());
+    }
+    const auto signature = cursor.fourcc("file signature");
+    if (!fourccEquals(signature, "8BPS")) {
+        throw ParseError(ErrorCode::InvalidSignature,
+                         "file signature is not 8BPS", 0);
+    }
+    const std::uint16_t version = cursor.u16("version");
+    if (version != 1U && version != 2U) {
+        throw ParseError(ErrorCode::UnsupportedVersion,
+                         "unsupported PSD version " + std::to_string(version) +
+                             " (expected 1 = PSD or 2 = PSB)",
+                         4);
+    }
+    const auto reserved = cursor.bytes(6, "reserved header bytes");
+    for (const std::byte value : reserved) {
+        if (byteToU8(value) != 0U) {
+            document.diagnostics.add(
+                Severity::Warning, DiagnosticCode::InvalidValue,
+                "reserved PSD header bytes are not zero", 6);
+            break;
+        }
+    }
+    Header header;
+    header.version = version;
+    header.channels = cursor.u16("channels");
+    header.height = cursor.u32("height");
+    header.width = cursor.u32("width");
+    header.depth = cursor.u16("depth");
+    header.colorMode = cursor.u16("color mode");
+
+    if (header.channels == 0U || header.channels > kMaxChannels) {
+        throw ParseError(ErrorCode::InvalidHeader,
+                         "invalid channel count " +
+                             std::to_string(header.channels) +
+                             " (PSD/PSB allows 1..56)",
+                         12);
+    }
+    if (header.width == 0U || header.height == 0U ||
+        header.width > kMaxDimension || header.height > kMaxDimension) {
+        throw ParseError(ErrorCode::InvalidHeader,
+                         "invalid canvas size " + std::to_string(header.width) +
+                             "x" + std::to_string(header.height) +
+                             " (PSD/PSB allows 1..300000)",
+                         14);
+    }
+    if (header.depth != 8U && header.depth != 16U && header.depth != 32U) {
+        throw ParseError(ErrorCode::UnsupportedFeature,
+                         "unsupported bit depth " +
+                             std::to_string(header.depth) +
+                             " (this release reads 8, 16, and 32-bit channels)",
+                         22);
+    }
+    if (header.colorMode !=
+            static_cast<std::uint16_t>(ColorMode::RGB) &&
+        header.colorMode !=
+            static_cast<std::uint16_t>(ColorMode::Grayscale)) {
+        throw ParseError(ErrorCode::UnsupportedFeature,
+                         "unsupported color mode " +
+                             std::string(colorModeName(header.mode())) +
+                             " (this release reads RGB and grayscale)",
+                         24);
+    }
+    if (header.channels < header.colorChannels()) {
+        throw ParseError(ErrorCode::InvalidHeader,
+                         "channel count " + std::to_string(header.channels) +
+                             " is smaller than the " +
+                             std::to_string(header.colorChannels()) +
+                             " color channels required by the mode",
+                         12);
+    }
+    document.header = header;
+    if (header.depth == 32U) {
+        document.diagnostics.add(
+            Severity::Info, DiagnosticCode::UnsupportedBitDepth,
+            "32-bit channels are exposed as native big-endian IEEE-754 binary32 "
+            "bytes; conversion is the caller's decision");
+    }
+
+    const std::uint32_t colorModeLength =
+        cursor.u32("color mode data length");
+    if (colorModeLength > cursor.remaining()) {
+        throw ParseError(ErrorCode::Truncated,
+                         "color mode data is truncated", cursor.offset());
+    }
+    const auto colorModeData =
+        cursor.bytes(colorModeLength, "color mode data");
+    document.colorModeData.assign(colorModeData.begin(), colorModeData.end());
+
+    parseResources(cursor, document);
+
+    const std::uint64_t budget =
+        options.memoryBudget == 0U ? kDefaultMemoryBudget : options.memoryBudget;
+    Budget memoryBudget(budget);
+    parseLayerAndMask(cursor, document, options, memoryBudget);
+    if (options.decodeComposite) {
+        document.composite = parseComposite(cursor, document.header, options,
+                                            memoryBudget, document.diagnostics);
+        if (!cursor.empty()) {
+            document.diagnostics.add(
+                Severity::Warning, DiagnosticCode::TrailingBytes,
+                "trailing bytes after the merged image data", cursor.offset());
+        }
+    } else {
+        cursor.skip(cursor.remaining(), "undecoded merged image data");
+    }
+    return document;
+}
+
+} // namespace
+
+Result<Document> read(std::span<const std::byte> bytes,
+                      const ReadOptions& options) {
+    try {
+        return Result<Document>(readDocument(bytes, options));
+    } catch (const ParseError& error) {
+        return Result<Document>(
+            Status::failure(error.code(), error.what(), error.offset()));
+    } catch (const std::bad_alloc&) {
+        return Result<Document>(Status::failure(
+            ErrorCode::MemoryBudgetExceeded,
+            "allocation failed while decoding channel data", 0));
+    } catch (const std::exception& error) {
+        return Result<Document>(
+            Status::failure(ErrorCode::Malformed, error.what(), 0));
+    } catch (...) {
+        return Result<Document>(
+            Status::failure(ErrorCode::Malformed, "unknown parsing failure", 0));
+    }
+}
+
+Result<Document> read(const std::filesystem::path& path,
+                      const ReadOptions& options) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        return Result<Document>(
+            Status::failure(ErrorCode::IoError,
+                            "cannot open " + path.string(), 0));
+    }
+    const std::streampos end = input.tellg();
+    if (end < 0) {
+        return Result<Document>(
+            Status::failure(ErrorCode::IoError,
+                            "cannot determine the size of " + path.string(), 0));
+    }
+    const auto size = static_cast<std::uintmax_t>(end);
+    if (size > std::numeric_limits<std::size_t>::max()) {
+        return Result<Document>(
+            Status::failure(ErrorCode::IoError,
+                            "file is too large address space", 0));
+    }
+    input.seekg(0, std::ios::beg);
+    std::vector<std::byte> buffer(static_cast<std::size_t>(size));
+    if (!buffer.empty()) {
+        input.read(reinterpret_cast<char*>(buffer.data()),
+                   static_cast<std::streamsize>(buffer.size()));
+        if (!input) {
+            return Result<Document>(
+                Status::failure(ErrorCode::IoError,
+                                "failed to read " + path.string(), 0));
+        }
+    }
+    return read(std::span<const std::byte>(buffer), options);
+}
+
+} // namespace psd

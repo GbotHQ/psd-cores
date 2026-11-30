@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+
+#include "psd/diagnostics.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace psd {
+
+/// Rectangle in PSD canvas coordinates. PSD stores top/left/bottom/right;
+/// right and bottom are exclusive.
+struct Rect {
+    std::int32_t top = 0;
+    std::int32_t left = 0;
+    std::int32_t bottom = 0;
+    std::int32_t right = 0;
+
+    [[nodiscard]] constexpr std::int32_t width() const noexcept {
+        return right - left;
+    }
+    [[nodiscard]] constexpr std::int32_t height() const noexcept {
+        return bottom - top;
+    }
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return right <= left || bottom <= top;
+    }
+
+    friend constexpr bool operator==(const Rect&, const Rect&) = default;
+};
+
+enum class ColorMode : std::uint16_t {
+    Bitmap = 0,
+    Grayscale = 1,
+    Indexed = 2,
+    RGB = 3,
+    CMYK = 4,
+    Multichannel = 7,
+    Duotone = 8,
+    Lab = 9,
+};
+
+[[nodiscard]] const char* colorModeName(ColorMode mode) noexcept;
+
+enum class Compression : std::uint16_t {
+    Raw = 0,
+    RLE = 1,
+    Zip = 2,
+    ZipPrediction = 3,
+};
+
+[[nodiscard]] const char* compressionName(Compression compression) noexcept;
+
+struct Header {
+    std::uint16_t version = 1;  ///< 1 = PSD, 2 = PSB
+    std::uint16_t channels = 0; ///< merged image channel count (includes alpha)
+    std::uint32_t height = 0;
+    std::uint32_t width = 0;
+    std::uint16_t depth = 8;      ///< 1, 8, 16, or 32
+    std::uint16_t colorMode = 3;  ///< see ColorMode
+
+    [[nodiscard]] constexpr bool isPsb() const noexcept { return version == 2; }
+    [[nodiscard]] constexpr ColorMode mode() const noexcept {
+        return static_cast<ColorMode>(colorMode);
+    }
+    /// Number of color channels for the mode (3 for RGB, 1 for grayscale).
+    [[nodiscard]] std::uint16_t colorChannels() const noexcept;
+};
+
+struct AdditionalInfo {
+    std::array<char, 4> signature{{'8', 'B', 'I', 'M'}};
+    std::array<char, 4> key{{'\0', '\0', '\0', '\0'}};
+    std::vector<std::byte> data;
+    /// Absolute file offset of the block signature.
+    std::uint64_t offset = 0;
+    /// Absolute file offset of the block's data bytes.
+    std::uint64_t dataOffset = 0;
+};
+
+struct ResourceBlock {
+    std::array<char, 4> signature{{'8', 'B', 'I', 'M'}};
+    std::uint16_t id = 0;
+    std::string name; ///< UTF-8 (decoded from MacRoman Pascal string)
+    std::vector<std::byte> data;
+};
+
+/// Resource 1005 fields. Resolution values are in pixels per unit.
+struct Resolution {
+    double horizontal = 72.0;
+    double vertical = 72.0;
+    std::uint16_t horizontalUnit = 1; ///< 1 = pixels per inch, 2 = per cm
+    std::uint16_t verticalUnit = 1;
+    std::uint16_t widthUnit = 1;
+    std::uint16_t heightUnit = 1;
+};
+
+struct Mask {
+    Rect rect;
+    std::uint8_t defaultColor = 0;
+    std::uint8_t flags = 0;
+    bool hasReal = false;
+    std::uint8_t realFlags = 0;
+    std::uint8_t realUserBackground = 0;
+    Rect realRect;
+    /// Bytes after the known fields (vector-mask parameters, padding, unknown
+    /// data), preserved verbatim.
+    std::vector<std::byte> extra;
+
+    [[nodiscard]] bool positionRelativeToLayer() const noexcept {
+        return (flags & 0x01U) != 0;
+    }
+    [[nodiscard]] bool disabled() const noexcept {
+        return (flags & 0x02U) != 0;
+    }
+    [[nodiscard]] bool inverted() const noexcept {
+        return (flags & 0x04U) != 0;
+    }
+    [[nodiscard]] bool fromRender() const noexcept {
+        return (flags & 0x08U) != 0;
+    }
+    [[nodiscard]] bool parametersApplied() const noexcept {
+        return (flags & 0x10U) != 0;
+    }
+};
+
+/// Decoded planar channel. Samples are stored in their native PSD form:
+/// big-endian unsigned 8/16-bit integers, or big-endian IEEE-754 binary32 for
+/// 32-bit documents. No color conversion, normalization, or premultiplication
+/// is performed.
+struct ChannelData {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint16_t depth = 8;
+    std::vector<std::byte> bytes;
+
+    [[nodiscard]] std::size_t bytesPerSample() const noexcept {
+        return depth == 32 ? 4U : (depth == 16 ? 2U : 1U);
+    }
+    [[nodiscard]] std::size_t rowBytes() const noexcept {
+        return static_cast<std::size_t>(width) * bytesPerSample();
+    }
+    [[nodiscard]] std::span<const std::byte> row(std::uint32_t y) const noexcept;
+    [[nodiscard]] std::uint8_t sample8(std::uint32_t x,
+                                       std::uint32_t y) const noexcept;
+    [[nodiscard]] std::uint16_t sample16(std::uint32_t x,
+                                         std::uint32_t y) const noexcept;
+    [[nodiscard]] float sampleFloat(std::uint32_t x,
+                                    std::uint32_t y) const noexcept;
+};
+
+struct Channel {
+    std::int16_t id = 0; ///< 0/1/2 color, -1 alpha, -2 user mask, -3 real mask
+    std::uint16_t compression = 0;
+    std::uint16_t depth = 8;
+    std::uint64_t dataLength = 0; ///< stored length, including compression field
+    /// Null when the channel was not decoded (ZIP, caller opted out, or a
+    /// diagnostic explains why).
+    std::shared_ptr<const ChannelData> data;
+
+    [[nodiscard]] bool decoded() const noexcept { return data != nullptr; }
+};
+
+struct ImageData {
+    std::uint16_t compression = 0;
+    std::vector<Channel> channels;
+
+    [[nodiscard]] const Channel* find(std::int16_t id) const noexcept;
+};
+
+enum class LayerKind : std::uint8_t {
+    Pixel,
+    Group,
+    Text,
+    Adjustment,
+    Fill,
+    SmartObject,
+    Unknown,
+};
+
+[[nodiscard]] const char* layerKindName(LayerKind kind) noexcept;
+
+enum class SectionDivider : std::uint8_t {
+    None = 0,
+    OpenFolder = 1,
+    ClosedFolder = 2,
+    Bounding = 3,
+};
+
+[[nodiscard]] const char* sectionDividerName(SectionDivider divider) noexcept;
+
+/// A group's bounding section-divider record (lsct/lsdk type 3). PSD/PSB
+/// serializes a group as: bounding record, child records, closing group
+/// record. Layer's normal fields describe the closing record; this struct
+/// preserves the bounding record and its additional-info blocks.
+struct GroupSection {
+    Rect rect;
+    std::string name;
+    std::string unicodeName;
+    std::vector<Channel> channels;
+    std::optional<Mask> mask;
+    std::array<char, 4> blendMode{{'n', 'o', 'r', 'm'}};
+    std::uint8_t opacity = 255;
+    std::uint8_t fillOpacity = 255;
+    std::uint8_t clipping = 0;
+    std::uint8_t flags = 0;
+    std::vector<std::byte> blendingRanges;
+    std::vector<AdditionalInfo> additionalInfo;
+    std::int32_t serializedIndex = -1;
+};
+
+struct Layer {
+    std::int32_t psdId = -1;    ///< lyid; -1 when absent
+    std::string name;           ///< UTF-8 from the record's Pascal name
+    std::string unicodeName;    ///< UTF-8 from luni when present
+    Rect rect;
+    LayerKind kind = LayerKind::Unknown;
+    std::vector<Channel> channels;
+    std::optional<Mask> mask;
+    std::array<char, 4> blendMode{{'n', 'o', 'r', 'm'}};
+    std::uint8_t opacity = 255;
+    std::uint8_t fillOpacity = 255;
+    std::uint8_t clipping = 0;
+    std::uint8_t flags = 0;
+    std::vector<std::byte> blendingRanges;
+    /// Every additional-info block, including the ones interpreted into fields
+    /// above, preserved byte-for-byte for round-trip.
+    std::vector<AdditionalInfo> additionalInfo;
+    /// Group children in document order; empty for leaves.
+    std::vector<Layer> children;
+    /// Index of this layer's primary record in the flat serialized list. For
+    /// a group this is the closing record; `groupSection` carries the opening
+    /// bounding record.
+    std::int32_t serializedIndex = -1;
+    SectionDivider divider = SectionDivider::None;
+    /// Present for groups only: the opening bounding record.
+    std::optional<GroupSection> groupSection;
+
+    [[nodiscard]] bool visible() const noexcept { return (flags & 0x02U) == 0; }
+    [[nodiscard]] bool transparencyProtected() const noexcept {
+        return (flags & 0x01U) != 0;
+    }
+    [[nodiscard]] bool isGroup() const noexcept {
+        return kind == LayerKind::Group;
+    }
+    [[nodiscard]] const std::string& displayName() const noexcept {
+        return unicodeName.empty() ? name : unicodeName;
+    }
+};
+
+struct Document {
+    Header header;
+    std::vector<std::byte> colorModeData;
+    std::vector<ResourceBlock> imageResources;
+    std::vector<Layer> layers;
+    std::shared_ptr<const ImageData> composite;
+    std::vector<std::byte> globalLayerMaskInfo;
+    std::vector<AdditionalInfo> globalAdditionalInfo;
+    std::optional<Resolution> resolution;
+    bool mergedTransparency = false;
+    Diagnostics diagnostics;
+
+    [[nodiscard]] const ResourceBlock* findResource(std::uint16_t id) const
+        noexcept;
+    [[nodiscard]] const ResourceBlock* iccProfile() const noexcept {
+        return findResource(1039);
+    }
+    [[nodiscard]] const Channel* findCompositeChannel(std::int16_t id) const
+        noexcept;
+};
+
+/// Convert a four-character code (blend mode, key) to an ASCII string.
+[[nodiscard]] std::string fourccToString(const std::array<char, 4>& code);
+
+} // namespace psd
