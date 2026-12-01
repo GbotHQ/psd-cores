@@ -33,15 +33,14 @@ and output formats.
 | PSD v1 / PSB v2 headers | Read; version, channels, dimensions, depth, mode |
 | RGB and grayscale | Read |
 | 8, 16, 32-bit channels | Read; 32-bit floats are native big-endian binary32 |
-| Raw and RLE channels | Read for layers and merged composite |
-| ZIP, ZIP-with-prediction | Recognized; explicit `UnsupportedCompression` diagnostic, channel left undecoded |
+| Raw, RLE, ZIP, and ZIP-with-prediction channels | Read for layer, mask, and merged-image channels at 8, 16, and 32 bits; ZIP prediction is reversed per section 1.3 |
 | Bitmap depth 1, CMYK, Lab, Indexed, Duotone, Multichannel reader | Explicit `UnsupportedFeature` failure (post-0.1) |
 | Layer records | Rects, blend mode, opacity, fill opacity, clipping, flags, IDs (`lyid`), names (`luni`), section dividers, groups |
 | Layer masks | `-2` and `-3` rects/flags; mask parameters preserved as raw bytes |
 | Unknown additional-info/resource blocks | Preserved byte-for-byte with diagnostics where interpretation is skipped |
 | Image resources, ICC (1039), resolution (1005) | Read; all blocks exposed |
-| Merged composite | Read for raw/RLE 8/16/32-bit; written from caller-supplied data |
-| Writer | PSD/PSB RGB and grayscale, 8/16-bit, pixel layers, groups, masks, IDs/names, blend/opacity/fill/clipping/flags, raw and RLE channels; 32-bit, CMYK/Lab, ZIP, and sample-depth conversion fail explicitly |
+| Merged composite | Read for raw, RLE, ZIP, and ZIP-with-prediction 8/16/32-bit; written from caller-supplied data |
+| Writer | PSD/PSB RGB and grayscale, 8/16-bit, pixel layers, groups, masks, IDs/names, blend/opacity/fill/clipping/flags, raw and RLE channels; 32-bit, CMYK/Lab, ZIP writing, and sample-depth conversion fail explicitly |
 | Writer unknown blocks | Resources, global additional-info, layer additional-info, blending ranges, and mask extras preserved; dropped blocks reported when `preserveUnknown` is false |
 | Writer destination safety | Full validation/encoding in memory; path writes use a same-directory temporary and rename, so failures leave the destination untouched |
 | Memory budget | Eager bounded decode; `ReadOptions::memoryBudget`, default 1 GiB |
@@ -76,7 +75,7 @@ The writer serializes the neutral model back to PSD or PSB:
 | Channels | Raw and RLE for layers and the merged composite |
 | Unknown data | Image resources, global/layer additional-info blocks, blending ranges, mask extras, color-mode data, and global layer mask data preserved byte-for-byte |
 | Composite | Caller-supplied `Document::composite`; a missing composite fails with `NotImplemented` unless `writeComposite` is false |
-| Explicit failures | 32-bit depth, CMYK/Lab, ZIP/ZIP-prediction channels, missing/undecoded channel data, inconsistent masks/rectangles, and depth conversion |
+| Explicit failures | 32-bit depth, CMYK/Lab, ZIP/ZIP-prediction channel writing, missing/undecoded channel data, inconsistent masks/rectangles, and depth conversion |
 
 16-bit layer records are written in an `Lr16` global additional-info block;
 8-bit records stay in the layer info section. Layer IDs, names, fill opacity,
@@ -95,6 +94,63 @@ and no output bytes. Authoring-time validation also opened every supported
 round-trip output, plus 8↔16-bit PSD/PSB conversions, with psd-tools 1.26.0;
 layer trees, layer pixels, composite planes, and preserved resources matched
 the source fixtures (only the expected unknown-key warnings were logged).
+
+### 1.3 ZIP channel decode
+
+Compression 2 (ZIP) and 3 (ZIP with prediction) decode for layer channels,
+layer-mask channels, and the merged composite, in PSD and PSB at 8, 16, and
+32 bits. Each layer channel payload is one zlib stream. The prediction filter
+is reversed per row:
+
+| Depth | ZIP with prediction filter |
+|---|---|
+| 8 | Per-byte delta within the row, wrapping at 256. |
+| 16 | Delta of big-endian 16-bit samples within the row, wrapping at 65536. |
+| 32 | Per-byte delta across a row stored as four de-interleaved byte planes, then re-interleaved into big-endian binary32 samples. |
+
+Photoshop's specification lists both ZIP codes without describing the filter
+or how merged-image planes are framed. The implementation follows the layout
+that psd-tools, ImageMagick, GIMP, and PhotoshopAPI agree on and validates it
+against fixtures generated from known source arrays. At 8 bits Photoshop
+itself writes plain ZIP (its 16- and 32-bit layer data uses prediction), but
+compression 3 at 8 bits is defined the same per-byte way by the reference
+readers, so such a file decodes rather than being rejected.
+
+The merged image data section is read in both framings found in the wild: one
+zlib stream covering every plane (what psd-tools writes) and one stream per
+plane (what a per-channel compressor emits). The first stream is probed to
+tell them apart; prediction is applied over `height * channels` rows, which is
+identical for either framing because every plane starts on a row boundary.
+
+Safety and diagnostics:
+
+- The memory budget is charged for the declared decoded size before inflating,
+  so a small stream cannot expand past the caller's budget.
+- A stream that ends before its zlib trailer fails with
+  `ErrorCode::Truncated`; corrupt deflate data or an Adler-32 mismatch fails
+  with `ErrorCode::Malformed`; a stream that inflates past the declared channel
+  size fails with `Malformed` instead of being truncated. No partial channel
+  or composite data is ever returned.
+- Bytes after a channel's zlib stream are reported as `TrailingBytes` and do
+  not fail the read; a channel is only accepted once its stream inflates to
+  exactly the declared size.
+- Prediction sums use unsigned arithmetic at the sample width, so wrap-around
+  is defined and cannot overflow.
+
+The system zlib is linked privately (`find_package(ZLIB)`); the installed
+CMake package calls `find_dependency(ZLIB)`, so consumers of the static
+library link it automatically. ZIP **writing** is not implemented; the writer
+still rejects compression 2/3 with `UnsupportedFeature` even when the samples
+are decoded, and a caller re-encodes by setting the channel compression to
+raw or RLE (section 1.2).
+
+Fixtures in `tests/fixtures/` cover 8/16/32-bit PSD and PSB ZIP and
+ZIP-with-prediction layers, a ZIP layer mask, a four-channel merged composite,
+a ZIP-prediction composite, single-stream and per-plane composite framing, and
+each failure path. `tests/fixtures/zip_sources.txt` records an FNV-1a hash of
+every source channel in native sample order; `tests/test_zip.cpp` compares
+every decoded channel against it and spot-checks row samples whose prediction
+delta wraps at the sample width.
 
 ## 2. Non-negotiable rules
 
@@ -316,7 +372,7 @@ psd-cores/
   src/model/              document/layer/channel types, diagnostics
   src/reader/             header, resources, layer records, channels, composite
   src/writer/             PSD/PSB serialization, block preservation
-  src/codecs/             raw, RLE, ZIP, ZIP-prediction
+  src/codecs/             raw, RLE, ZIP, ZIP-prediction (system zlib)
   src/compose/            optional flatten/rasterize helpers
   tests/                  unit, round-trip, corpus, cross-app adapters
   fuzz/                   reader/writer targets
@@ -492,7 +548,7 @@ Known unsupported paths and explicit behavior:
 
 | Path | Reader | Writer |
 |---|---|---|
-| ZIP / ZIP-with-prediction channels | Channel left undecoded with `UnsupportedCompression`; structure and masks still read | `UnsupportedFeature` (cannot write undecoded data) |
+| ZIP / ZIP-with-prediction writing | Read fully for layers, masks, and the merged image (section 1.3) | `UnsupportedFeature`; re-encode by setting the channel compression to raw or RLE |
 | 32-bit depth | Read; samples are native big-endian binary32 | `UnsupportedFeature` (`NotImplemented` for depth conversion) |
 | CMYK, Lab, Indexed, Duotone, Multichannel, bitmap depth 1 | `UnsupportedFeature` | `UnsupportedFeature` |
 | Group nesting > `kMaxLayerDepth` | Flattened at the enclosing level with `LayerStructureRepaired` | `UnsupportedFeature`; flatten the model |
@@ -542,8 +598,8 @@ decision before 1.0.
 - **Exit so far:** corpus fixtures parse; malformed/truncated inputs fail with
   diagnostics; ASan/UBSan clean on the test suite; structure and raw/RLE pixel
   output cross-checked against psd-tools on 59 real consumer PSDs.
-- **Remaining P1:** lazy/streaming channels, ZIP/ZIP-prediction decode,
-  bitmap depth 1 and CMYK/Lab readers. Fuzz targets, regression tests, and a
+- **Remaining P1:** lazy/streaming channels, bitmap depth 1 and CMYK/Lab
+  readers. Fuzz targets, regression tests, and a
   bounded fuzz gate are in place (section 8.1).
 
 ### P2 — Writer and round-trip
@@ -565,8 +621,8 @@ decision before 1.0.
 
 ### P4 — Breadth and hardening
 
-- ZIP/ZIP-prediction read, 32-bit read, CMYK/Lab read, text/smart-object/
-  adjustment structural exposure, PSB writer breadth.
+- 32-bit read, CMYK/Lab read, text/smart-object/adjustment structural exposure,
+  PSB writer breadth, optional ZIP writing.
 - Fuzz, performance, security, and compatibility hardening.
 - **Exit:** 1.0 criteria: one core, one writer, no app caps in core, combined
   corpus/fuzz clean, license/provenance complete.
@@ -584,6 +640,7 @@ decision before 1.0.
 | Corpus license/provenance | Generated/CC0 fixtures; separate corpus repo if needed |
 | `psd_sdk` is insufficient | Use as BSD reference/base; replace internally without changing API |
 | Mica/Sunder/AnimeEffects differ on layer semantics | Adapter tests; shared structural corpus; app-specific policy outside core |
+| System zlib is a new runtime dependency | One widely available library, linked privately; the package config exports `find_dependency(ZLIB)`; the memory budget bounds inflate output |
 
 ## 12. Open decisions
 

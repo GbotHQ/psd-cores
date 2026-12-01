@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
 @PACKAGE_INIT@
 
+include(CMakeFindDependencyMacro)
+# psd-core decodes ZIP channels with zlib. A static library propagates the
+# link requirement, so every consumer needs the imported target defined.
+find_dependency(ZLIB)
+
 include("${CMAKE_CURRENT_LIST_DIR}/psd-coreTargets.cmake")
 
 check_required_components(psd-core)

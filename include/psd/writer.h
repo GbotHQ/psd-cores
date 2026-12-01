@@ -16,8 +16,9 @@ namespace psd {
 /// v1 writes PSD (version 1) and PSB (version 2) documents in RGB and
 /// grayscale at 8 or 16 bits per channel. Channel samples are never converted:
 /// `depth` selects the native document depth (0) or must equal it. A 32-bit
-/// document, CMYK/Lab/other color mode, or an undecoded (ZIP) channel is
-/// rejected with a clear error.
+/// document, CMYK/Lab/other color mode, or a ZIP-compressed channel is
+/// rejected with a clear error; this release writes raw and RLE channels
+/// only.
 struct WriteOptions {
     /// Output bit depth. 0 follows Document::header.depth. This release writes
     /// 8- and 16-bit samples only and does not requantize.
