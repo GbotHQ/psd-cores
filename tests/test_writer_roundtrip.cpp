@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -465,6 +466,23 @@ void checkSignature(psdtest::Context& ctx, const std::string& encoded,
     }
 }
 
+/// The writer emits raw and RLE only. A ZIP document reads with decoded
+/// samples, so an adapter can re-encode it by declaring the stored
+/// compression it wants; this helper applies that to a whole model.
+void markChannelsAsRle(std::vector<psd::Layer>& layers) {
+    for (auto& layer : layers) {
+        for (auto& channel : layer.channels) {
+            channel.compression = 1;
+        }
+        if (layer.groupSection.has_value()) {
+            for (auto& channel : layer.groupSection->channels) {
+                channel.compression = 1;
+            }
+        }
+        markChannelsAsRle(layer.children);
+    }
+}
+
 } // namespace
 
 PSD_TEST(writer_roundtrips_supported_fixtures) {
@@ -497,6 +515,52 @@ PSD_TEST(writer_roundtrips_supported_fixtures) {
                           std::to_string(output->diagnostics.size()) +
                           " reader diagnostics");
         }
+    }
+}
+
+PSD_TEST(writer_reencodes_decoded_zip_channels_as_rle) {
+    const char* fixtures[] = {"zip8_rgb.psd", "zip8_gray.psd",
+                              "zip16_rgb.psd", "zip16_rgb.psb"};
+    for (const char* name : fixtures) {
+        auto input = psdtest::requireDocument(ctx, name);
+        REQUIRE(ctx, input.has_value());
+        REQUIRE(ctx, input->composite != nullptr);
+
+        psd::Document expected = *input;
+        markChannelsAsRle(expected.layers);
+        auto composite = std::make_shared<psd::ImageData>(*expected.composite);
+        composite->compression = 1;
+        for (auto& channel : composite->channels) {
+            channel.compression = 1;
+        }
+        expected.composite = composite;
+
+        psd::WriteOptions options;
+        options.version = expected.header.version;
+        options.depth = 0;
+        options.preserveUnknown = true;
+        options.writeComposite = true;
+        std::ostringstream output;
+        const auto writeResult = psd::write(expected, options, output);
+        if (!writeResult.ok()) {
+            fail(ctx, std::string(name) + ": write failed: " +
+                          psd::errorCodeName(writeResult.status().code) + ": " +
+                          writeResult.status().message);
+            continue;
+        }
+        const std::string encoded = output.str();
+        checkSignature(ctx, encoded, expected.header.version, name);
+        const auto span = std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(encoded.data()),
+            encoded.size());
+        auto outputDocument = psd::read(span);
+        if (!outputDocument.ok()) {
+            fail(ctx, std::string(name) + ": re-read failed: " +
+                          psd::errorCodeName(outputDocument.status().code));
+            continue;
+        }
+        compareDocuments(ctx, expected, outputDocument.value(),
+                         std::string(name) + " ZIP to RLE");
     }
 }
 
@@ -572,6 +636,8 @@ PSD_TEST(writer_fixture_matrix) {
     };
     const Case cases[] = {
         {"gray8_1x1.psd", true, true, psd::ErrorCode::None},
+        // ZIP-compressed channels decode now, but the writer still emits raw
+        // and RLE only, so a ZIP document is readable and not writable.
         {"gray8_rle.psd", true, true, psd::ErrorCode::None},
         {"gray16_raw.psb", true, true, psd::ErrorCode::None},
         {"rgb8_raw.psd", true, true, psd::ErrorCode::None},

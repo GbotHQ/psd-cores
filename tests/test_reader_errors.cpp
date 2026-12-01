@@ -45,6 +45,18 @@ PSD_TEST(malformed_inputs_fail_cleanly) {
          {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
         {"bad_rle.psd",
          {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+        {"bad_zip_layer_stream.psd",
+         {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+        {"short_zip_layer.psd",
+         {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+        {"oversized_zip_layer.psd",
+         {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+        {"truncated_zip_composite.psd",
+         {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+        {"corrupt_zip_composite.psd",
+         {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+        {"oversized_zip_composite.psd",
+         {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
     };
     for (const auto& testCase : cases) {
         auto status = requireFailure(ctx, testCase.file);

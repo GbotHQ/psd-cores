@@ -8,6 +8,7 @@ extreme rectangle corners (saturating Rect accessors).
 """
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 
@@ -69,6 +70,43 @@ def nested_groups(levels):
     return psd(body)
 
 
+def zip_prediction(data, width, height):
+    """8-bit PSD ZIP prediction: per-row byte delta."""
+    out = bytearray()
+    for row in range(height):
+        line = data[row * width:(row + 1) * width]
+        previous = 0
+        for value in line:
+            out.append((value - previous) & 0xFF)
+            previous = value
+    return bytes(out)
+
+
+def zip_document(compression, prediction, width=2, height=2):
+    """A 2x2 grayscale PSD whose merged image is one zlib stream."""
+    pixels = bytes([0, 64, 128, 255])
+    raw = zip_prediction(pixels, width, height) if prediction else pixels
+    file = b"8BPS" + u16(1) + bytes(6)
+    file += u16(1) + u32(height) + u32(width) + u16(8) + u16(1)
+    file += u32(0) + u32(0)  # color mode and image resources
+    file += u32(0)  # empty layer and mask section
+    file += u16(compression) + zlib.compress(raw)
+    return file
+
+
+def zip_bomb_document():
+    """A 64x64 ZIP composite that inflates to a single byte.
+
+    Exercises the declared-size check: the stream must not be padded out to
+    the channel size, and the memory budget is charged before inflating.
+    """
+    file = b"8BPS" + u16(1) + bytes(6)
+    file += u16(1) + u32(64) + u32(64) + u16(8) + u16(1)
+    file += u32(0) + u32(0) + u32(0)
+    file += u16(2) + zlib.compress(b"\x00")
+    return file
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: generate_seeds.py <output-directory>", file=sys.stderr)
@@ -90,6 +128,10 @@ def main():
     while len(extreme) % 4:
         extreme += b"\x00"
     (output / "extreme_rect.psd").write_bytes(psd(extreme))
+
+    (output / "zip_composite_8.psd").write_bytes(zip_document(2, False))
+    (output / "zip_prediction_8.psd").write_bytes(zip_document(3, True))
+    (output / "zip_bomb_64x64.psd").write_bytes(zip_bomb_document())
     return 0
 
 
