@@ -497,11 +497,16 @@ cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DPSD_CORE_BUILD_TESTS=OFF -DPSD_CORE_BUILD_TOOLS=OFF \
     -DPSD_CORE_BUILD_FUZZERS=ON \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-heavygate --build -- cmake --build build-fuzz -j8
 
-# 180 s per target, one worker (PSD_FUZZ_SECONDS / PSD_FUZZ_JOBS override):
-PSD_FUZZ_SECONDS=180 fuzz/run_campaign.sh
+# The campaign configures, builds, and runs both targets in one gated job.
+# MEMGATE_NO_ULIMIT=1 gives ASan its virtual shadow mapping; the scope still
+# caps resident memory. 180 s per target is the default below:
+PSD_FUZZ_SECONDS=180 MEMGATE_NO_ULIMIT=1 heavygate --profile -- fuzz/run_campaign.sh
 ```
+
+The campaign script builds directly when it already runs under heavygate and
+uses the build lane otherwise; a nested `heavygate --build --` inside a gated
+job would wait for that job's own exclusive marker.
 
 The 0.1.0 bounded campaign used 120-180 s per target with `-timeout=10`,
 `-max_len=262144`, the fixture corpus plus generated seeds, and mutations. It
