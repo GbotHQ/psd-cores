@@ -680,6 +680,13 @@ PSD_TEST(writer_rejects_undecoded_and_zip_channels) {
     expectWriteFailure(ctx, zipLayer, options,
                        psd::ErrorCode::UnsupportedFeature);
 
+    // A decoded ZIP channel is readable and complete, but the writer still
+    // has no deflate encoder; the caller re-encodes by declaring raw or RLE.
+    auto decodedZipLayer = document;
+    decodedZipLayer.layers[0].channels[0].compression = 3;
+    expectWriteFailure(ctx, decodedZipLayer, options,
+                       psd::ErrorCode::UnsupportedFeature);
+
     auto missingLayer = document;
     missingLayer.layers[0].channels[0].data.reset();
     expectWriteFailure(ctx, missingLayer, options,

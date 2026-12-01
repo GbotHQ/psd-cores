@@ -259,41 +259,6 @@ PSD_TEST(pixels_float32_rle) {
     CHECK_EQ(ctx, composite->data->sampleFloat(0, 0), 0.5F);
 }
 
-PSD_TEST(zip_channels_are_explicitly_undecoded) {
-    auto document = requireDocument(ctx, "zip_layer.psd");
-    REQUIRE(ctx, document.has_value());
-    const auto& doc = *document;
-    REQUIRE(ctx, doc.layers.size() == 2U);
-    for (const auto& layer : doc.layers) {
-        CHECK(ctx, layer.channels.size() >= 3U);
-        for (const auto& channel : layer.channels) {
-            CHECK(ctx, !channel.decoded());
-            CHECK(ctx, channel.compression == 2 || channel.compression == 3);
-        }
-    }
-    const auto zipDiagnostics = doc.diagnostics.count(
-        psd::DiagnosticCode::UnsupportedCompression);
-    CHECK(ctx, zipDiagnostics >= 6U);
-    CHECK(ctx, doc.composite != nullptr);
-    const auto* composite = findComposite(doc, 0);
-    REQUIRE(ctx, composite != nullptr && composite->decoded());
-    CHECK_EQ(ctx, composite->data->sample8(0, 0), 0);
-}
-
-PSD_TEST(zip_composite_is_explicitly_undecoded) {
-    auto document = requireDocument(ctx, "zip_composite.psd");
-    REQUIRE(ctx, document.has_value());
-    const auto& doc = *document;
-    REQUIRE(ctx, doc.composite != nullptr);
-    CHECK_EQ(ctx, doc.composite->compression, 2);
-    REQUIRE(ctx, doc.composite->channels.size() == 3U);
-    for (const auto& channel : doc.composite->channels) {
-        CHECK(ctx, !channel.decoded());
-    }
-    CHECK(ctx, doc.diagnostics.count(
-                   psd::DiagnosticCode::UnsupportedCompression) >= 3U);
-}
-
 PSD_TEST(read_options_respected) {
     psd::ReadOptions noChannels;
     noChannels.decodeChannels = false;

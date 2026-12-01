@@ -33,6 +33,7 @@ set(PSD_CORE_SOURCES
     src/model/model.cpp
     src/model/text.cpp
     src/codecs/channel_codec.cpp
+    src/codecs/zip_codec.cpp
     src/reader/reader.cpp
     src/writer/writer.cpp)
 
@@ -40,6 +41,12 @@ add_library(psd-core ${PSD_CORE_SOURCES})
 add_library(psd-core::psd-core ALIAS psd-core)
 
 target_compile_features(psd-core PUBLIC cxx_std_20)
+
+# ZIP (deflate) channels use the system zlib. It is linked privately, but a
+# static psd-core still propagates the link dependency to consumers, so the
+# installed package config calls find_dependency(ZLIB).
+find_package(ZLIB REQUIRED)
+target_link_libraries(psd-core PRIVATE ZLIB::ZLIB)
 set_target_properties(psd-core PROPERTIES
     CXX_EXTENSIONS OFF
     OUTPUT_NAME psd-core
@@ -109,6 +116,7 @@ if(PSD_CORE_BUILD_TESTS)
         tests/test_reader_pixels.cpp
         tests/test_reader_errors.cpp
         tests/test_fuzz_regressions.cpp
+        tests/test_zip.cpp
         tests/test_writer.cpp
         tests/test_writer_roundtrip.cpp)
     target_link_libraries(psd-core-tests PRIVATE psd-core)

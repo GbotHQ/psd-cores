@@ -5,9 +5,14 @@
 # seeds, and mutations. Builds the sanitizer-instrumented fuzz targets through
 # heavygate when it is available, then runs the reader and writer targets.
 #
-#   PSD_FUZZ_SECONDS=120 PSD_FUZZ_JOBS=4 fuzz/run_campaign.sh
+#   MEMGATE_NO_ULIMIT=1 heavygate --profile -- fuzz/run_campaign.sh
+#
+# Run the campaign inside the gated exclusive lane. ASan reserves a very large
+# virtual shadow region, so the process needs MEMGATE_NO_ULIMIT=1 (memgate
+# documents this for sanitizers); the systemd scope still caps resident memory.
 #
 # Defaults: 60 seconds per target, one worker, work files under build-fuzz/.
+# PSD_FUZZ_SECONDS and PSD_FUZZ_JOBS override the time and worker count.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,7 +35,12 @@ cmake -S "$root" -B "$build" -G Ninja \
     -DCMAKE_C_COMPILER=clang \
     -DCMAKE_CXX_COMPILER=clang++ >/dev/null
 
-if command -v heavygate >/dev/null 2>&1; then
+# Nested heavygate with flags is not safe inside an outer gated job (the inner
+# call would wait for the outer job's exclusive marker), so build directly when
+# the campaign already runs under heavygate and use the build lane otherwise.
+if [[ "${HEAVYGATE_HELD:-0}" == "1" ]]; then
+    cmake --build "$build" -j8
+elif command -v heavygate >/dev/null 2>&1; then
     heavygate --build -- cmake --build "$build" -j8
 else
     cmake --build "$build" -j8

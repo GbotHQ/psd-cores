@@ -28,3 +28,7 @@
 "lum "
 "pass"
 "diss"
+# zlib stream headers for the ZIP channel codec.
+"\x78\x9c"
+"\x78\x01"
+"\x78\xda"

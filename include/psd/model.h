@@ -188,7 +188,7 @@ struct Channel {
     std::uint16_t compression = 0;
     std::uint16_t depth = 8;
     std::uint64_t dataLength = 0; ///< stored length, including compression field
-    /// Null when the channel was not decoded (ZIP, caller opted out, or a
+    /// Null when the channel was not decoded (caller opted out, or a
     /// diagnostic explains why).
     std::shared_ptr<const ChannelData> data;
 

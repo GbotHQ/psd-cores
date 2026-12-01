@@ -2,6 +2,7 @@
 #include "psd/reader.h"
 
 #include "codecs/channel_codec.h"
+#include "codecs/zip_codec.h"
 #include "model/text.h"
 #include "psd/version.h"
 #include "reader/byte_reader.h"
@@ -709,7 +710,8 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
             channel.depth = header.depth;
             channel.dataLength = blob.length;
             if (options.decodeChannels) {
-                if (blob.compression == 0U || blob.compression == 1U) {
+                if (blob.compression == 0U || blob.compression == 1U ||
+                    blob.compression == 2U || blob.compression == 3U) {
                     const Dimensions dimensions =
                         channelDimensions(record, blob.id);
                     const std::uint64_t expected = detail::decodedChannelBytes(
@@ -722,11 +724,16 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                         bytes = detail::decodeRawChannel(
                             blob.payload, dimensions.width, dimensions.height,
                             header.depth, blob.payloadOffset, &trailing);
-                    } else {
+                    } else if (blob.compression == 1U) {
                         bytes = detail::decodeRleChannel(
                             blob.payload, dimensions.width, dimensions.height,
                             header.depth, header.isPsb(), blob.payloadOffset,
                             &trailing);
+                    } else {
+                        bytes = detail::decodeZipChannel(
+                            blob.payload, dimensions.width, dimensions.height,
+                            header.depth, blob.compression == 3U,
+                            blob.payloadOffset, &trailing);
                     }
                     if (trailing) {
                         diagnostics.add(
@@ -745,7 +752,9 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                             std::to_string(blob.id) + " uses " +
                             compressionName(
                                 static_cast<Compression>(blob.compression)) +
-                            " compression, which this release does not decode",
+                            " compression, which this release does not decode "
+                            "(raw, RLE, ZIP, and ZIP with prediction are "
+                            "supported)",
                         blob.offset, path);
                 }
             }
@@ -1134,6 +1143,36 @@ parseComposite(Cursor& cursor, const Header& header,
             channel.data = makeChannelData(
                 header.width, header.height, header.depth, std::move(bytes));
         }
+    } else if (compression == 2U || compression == 3U) {
+        const std::uint64_t compositeBytes =
+            checkedMul(planeBytes, header.channels, startOffset,
+                       "merged composite size");
+        budget.charge(compositeBytes, cursor.offset(), "merged composite");
+        const std::span<const std::byte> payload(cursor.current(),
+                                                 cursor.remaining());
+        std::size_t consumed = 0;
+        std::vector<std::byte> bytes = detail::decodeZipComposite(
+            payload, header.width, header.height, header.depth,
+            header.channels, compression == 3U, cursor.offset(), &consumed);
+        if (bytes.size() != compositeBytes) {
+            throw ParseError(ErrorCode::Malformed,
+                             "merged composite ZIP decode produced " +
+                                 std::to_string(bytes.size()) + " bytes, "
+                                 "expected " +
+                                 std::to_string(compositeBytes),
+                             cursor.offset());
+        }
+        cursor.skip(consumed, "merged composite ZIP data");
+        const auto planeSize = static_cast<std::size_t>(planeBytes);
+        for (std::size_t i = 0; i < image->channels.size(); ++i) {
+            const auto begin = static_cast<std::ptrdiff_t>(i * planeSize);
+            const auto end =
+                static_cast<std::ptrdiff_t>((i + 1U) * planeSize);
+            std::vector<std::byte> plane(bytes.begin() + begin,
+                                         bytes.begin() + end);
+            image->channels[i].data = makeChannelData(
+                header.width, header.height, header.depth, std::move(plane));
+        }
     } else {
         for (const auto& channel : image->channels) {
             diagnostics.add(
@@ -1141,11 +1180,10 @@ parseComposite(Cursor& cursor, const Header& header,
                 std::string("merged composite channel ") +
                     std::to_string(channel.id) + " uses " +
                     compressionName(static_cast<Compression>(compression)) +
-                    " compression, which this release does not decode",
+                    " compression, which this release does not decode (raw, "
+                    "RLE, ZIP, and ZIP with prediction are supported)",
                 startOffset);
         }
-        // The composite is the last section. Its per-channel payload lengths
-        // are not independently addressable for ZIP, so nothing more is read.
         cursor.skip(cursor.remaining(), "undecoded composite data");
     }
 

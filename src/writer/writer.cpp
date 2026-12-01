@@ -386,14 +386,6 @@ prepareChannel(const Channel& channel, const Dimensions& expected,
                  (layerPath.empty() ? "" : " in " + layerPath));
     }
     if (channel.data == nullptr) {
-        if (channel.compression == 2U || channel.compression == 3U) {
-            fail(ErrorCode::UnsupportedFeature,
-                 std::string(compressionScope) + " channel " +
-                     std::to_string(channel.id) +
-                     " was not decoded (ZIP compression) and cannot be "
-                     "written" +
-                     (layerPath.empty() ? "" : " in " + layerPath));
-        }
         fail(ErrorCode::Malformed,
              std::string(compressionScope) + " channel " +
                  std::to_string(channel.id) +

@@ -21,9 +21,9 @@ struct ReadOptions {
     /// with ErrorCode::MemoryBudgetExceeded; the reader never returns a
     /// partially decoded document silently.
     std::uint64_t memoryBudget = 0;
-    /// Decode layer channel data (raw and RLE; ZIP stays undecoded).
+    /// Decode layer channel data (raw, RLE, ZIP, and ZIP with prediction).
     bool decodeChannels = true;
-    /// Decode the merged composite (raw and RLE; ZIP stays undecoded).
+    /// Decode the merged composite (raw, RLE, ZIP, and ZIP with prediction).
     bool decodeComposite = true;
 };
 
