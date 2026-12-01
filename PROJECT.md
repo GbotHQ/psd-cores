@@ -152,6 +152,13 @@ every source channel in native sample order; `tests/test_zip.cpp` compares
 every decoded channel against it and spot-checks row samples whose prediction
 delta wraps at the sample width.
 
+Development validation also decoded two Photoshop-authored documents from
+PhotoshopAPI's MIT test corpus (`Compression_ZipPrediction_16bit.psd` and
+`..._32bit.psd`, whose layer records live in `Lr16`/`Lr32` blocks) and every
+one of the 20 layer-channel dumps per file matched psd-tools byte for byte.
+Those files are not vendored: the corpus rule keeps third-party PSD content
+out of the repository.
+
 ## 2. Non-negotiable rules
 
 1. **No Qt, no UI, no app types in the core.** C++20, standard library only.
@@ -505,7 +512,16 @@ hangs, sanitizer reports, or OOM. A fresh-seed repeat at 120 s executed
 container reports a cgroup-inflated RSS to sanitizer_common, so campaigns use
 `-rss_limit_mb=0` plus
 `-malloc_limit_mb=512`; on a normal host set `PSD_FUZZ_RSS_LIMIT_MB=2048`.
-ASan/UBSan are enabled with `-fno-sanitize-recover=all`.
+ASan/UBSan are enabled with `-fno-sanitize-recover=all`. ASan reserves a very
+large virtual shadow region, so the campaign process runs with
+`MEMGATE_NO_ULIMIT=1` as memgate documents; the systemd scope still caps
+resident memory.
+
+The ZIP slice's campaign ran 60 s per target over the 49-file corpus (the
+0.1.0 fixtures plus every ZIP fixture and the generated 8-bit ZIP,
+ZIP-prediction, and 64x64 short-stream seeds). The reader executed 84,240
+units (peak RSS 138 MiB) and the writer 136,543 units (peak RSS 200 MiB), with
+no artifacts, crashes, hangs, or sanitizer reports.
 
 Failures found and fixed in this slice:
 
