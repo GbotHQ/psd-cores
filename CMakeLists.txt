@@ -74,10 +74,15 @@ if(PSD_CORE_ENABLE_ZIP)
         # handful of objects inflate needs as a private object library.
         include(FetchContent)
         enable_language(C)
+        # CMP0135 (extraction timestamps) only exists from CMake 3.24; the
+        # project still supports 3.20, so set it when available rather than
+        # passing the newer DOWNLOAD_EXTRACT_TIMESTAMP keyword to old CMake.
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif()
         FetchContent_Declare(psd-core-zlib
             URL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
             URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
-            DOWNLOAD_EXTRACT_TIMESTAMP ON
             SOURCE_SUBDIR psd-core-do-not-configure)
         FetchContent_MakeAvailable(psd-core-zlib)
         add_library(psd-core-zlib OBJECT
