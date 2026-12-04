@@ -108,7 +108,8 @@ Indexed/Duotone/Multichannel/Bitmap, ZIP, and depth-conversion round-trips.
 Authoring-time validation also opened every supported round-trip output, plus
 8<->16-bit PSD/PSB conversions, with psd-tools 1.26.0; layer trees, layer
 pixels, composite planes, and preserved resources matched the source fixtures
-(only the expected unknown-key warnings were logged).
+(only the expected unknown-key warnings were logged). The 0.2.0 encoders were
+cross-checked the same way (section 8.3).
 
 ### 1.3 ZIP channels
 
@@ -839,6 +840,17 @@ parse-only comparison would not be like-for-like even if it were available.
 
 The numbers are a report, not a gate: `psd-core-bench` is a development tool
 and no ctest case asserts a timing threshold.
+
+Authoring-time encoder cross-check (psd-tools 1.26.0, a separate implementation):
+a document read from each of `zip8_rgb`, `zip16_rgb`, `zip32_rgb`,
+`cmyk8_zip`, `cmyk16_zip`, `lab32_raw`, `bitmap1_rle`, `indexed8_rle`, and
+`ae_masked_rgb8_rle` was written back with the writer, and psd-tools decoded the
+output: header, color-mode data, every composite plane, and every layer and mask
+channel were byte-identical to its decode of the input. A 16->8 conversion of
+`rgb16_rle` written by the writer matched `(v16 + 128) / 257` for every
+composite plane and layer channel when psd-tools decoded it. This checks the
+ZIP and prediction *encoders* against an independent decoder rather than only
+against psd-core's own decoder.
 
 
 ### 0.2.0 fuzz campaign
