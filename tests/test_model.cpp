@@ -26,7 +26,11 @@ PSD_TEST(model_primitives) {
 
     CHECK_EQ(ctx, std::string("norm"),
              psd::fourccToString(std::array<char, 4>{'n', 'o', 'r', 'm'}));
-    CHECK_EQ(ctx, std::string("0.1.0"), std::string(psd::versionString()));
+    // The version macro in include/psd/version.h and the CMake project version
+    // are bumped together; PSD_TEST_EXPECTED_VERSION comes from CMake so a
+    // mismatch fails the suite instead of shipping.
+    CHECK_EQ(ctx, std::string(PSD_TEST_EXPECTED_VERSION),
+             std::string(psd::versionString()));
     CHECK_EQ(ctx, std::string("truncated"),
              std::string(psd::errorCodeName(psd::ErrorCode::Truncated)));
 }

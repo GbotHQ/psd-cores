@@ -466,6 +466,7 @@ void checkSignature(psdtest::Context& ctx, const std::string& encoded,
     }
 }
 
+#if PSD_CORE_HAS_ZIP
 /// The writer emits raw and RLE only. A ZIP document reads with decoded
 /// samples, so an adapter can re-encode it by declaring the stored
 /// compression it wants; this helper applies that to a whole model.
@@ -482,6 +483,7 @@ void markChannelsAsRle(std::vector<psd::Layer>& layers) {
         markChannelsAsRle(layer.children);
     }
 }
+#endif
 
 } // namespace
 
@@ -519,6 +521,7 @@ PSD_TEST(writer_roundtrips_supported_fixtures) {
 }
 
 PSD_TEST(writer_reencodes_decoded_zip_channels_as_rle) {
+#if PSD_CORE_HAS_ZIP
     const char* fixtures[] = {"zip8_rgb.psd", "zip8_gray.psd",
                               "zip16_rgb.psd", "zip16_rgb.psb"};
     for (const char* name : fixtures) {
@@ -562,6 +565,11 @@ PSD_TEST(writer_reencodes_decoded_zip_channels_as_rle) {
         compareDocuments(ctx, expected, outputDocument.value(),
                          std::string(name) + " ZIP to RLE");
     }
+#else
+    // A no-zlib build cannot read a ZIP document at all, so there are no
+    // decoded channels to re-encode.
+    CHECK(ctx, true);
+#endif
 }
 
 PSD_TEST(writer_reencodes_psd_as_psb) {
@@ -649,10 +657,17 @@ PSD_TEST(writer_fixture_matrix) {
         {"resources.psd", true, true, psd::ErrorCode::None},
         {"rgb32_raw.psd", true, false, psd::ErrorCode::UnsupportedFeature},
         {"rgb32_rle.psd", true, false, psd::ErrorCode::UnsupportedFeature},
+#if PSD_CORE_HAS_ZIP
         {"zip_layer.psd", true, false,
          psd::ErrorCode::UnsupportedFeature},
         {"zip_composite.psd", true, false,
          psd::ErrorCode::UnsupportedFeature},
+#else
+        // No zlib: these documents fail to read instead of reaching the
+        // writer's own ZIP rejection.
+        {"zip_layer.psd", false, false, psd::ErrorCode::None},
+        {"zip_composite.psd", false, false, psd::ErrorCode::None},
+#endif
         {"bad_depth.psd", false, false, psd::ErrorCode::None},
         {"bad_resource_length.psd", false, false, psd::ErrorCode::None},
         {"bad_rle.psd", false, false, psd::ErrorCode::None},
@@ -713,6 +728,7 @@ PSD_TEST(writer_fixture_matrix) {
 }
 
 PSD_TEST(writer_zip_composite_can_be_skipped) {
+#if PSD_CORE_HAS_ZIP
     auto input = psdtest::requireDocument(ctx, "zip_composite.psd");
     REQUIRE(ctx, input.has_value());
     psd::WriteOptions options;
@@ -728,6 +744,10 @@ PSD_TEST(writer_zip_composite_can_be_skipped) {
     CHECK(ctx, outputDocument.value().composite == nullptr);
     CHECK(ctx, outputDocument.value().diagnostics.count(
                    psd::DiagnosticCode::MissingComposite) >= 1U);
+#else
+    // Without zlib the document cannot be read, so there is nothing to skip.
+    CHECK(ctx, true);
+#endif
 }
 
 PSD_TEST(writer_roundtrip_without_composite) {

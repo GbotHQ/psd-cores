@@ -2,7 +2,9 @@
 #include "psd/reader.h"
 
 #include "codecs/channel_codec.h"
+#if PSD_CORE_HAS_ZIP
 #include "codecs/zip_codec.h"
+#endif
 #include "model/text.h"
 #include "psd/version.h"
 #include "reader/byte_reader.h"
@@ -33,6 +35,33 @@ using detail::ParseError;
 
 constexpr std::uint32_t kMaxDimension = 300000U;
 constexpr std::uint16_t kMaxChannels = 56U;
+
+/// Compression names this build can decode, for diagnostics about files that
+/// use something else.
+[[nodiscard]] std::string_view supportedCompressionText() noexcept {
+#if PSD_CORE_HAS_ZIP
+    return "raw, RLE, ZIP, and ZIP with prediction are supported";
+#else
+    return "raw and RLE are supported; this build has no ZIP support";
+#endif
+}
+
+#if !PSD_CORE_HAS_ZIP
+/// ZIP channel decoding is a build option. Without it, a ZIP-compressed
+/// channel must not decode as empty or garbage data: the read fails and says
+/// why. Raw and RLE documents read normally.
+[[noreturn]] void throwZipNotBuilt(std::uint16_t compression,
+                                   std::uint64_t offset) {
+    throw ParseError(
+        ErrorCode::UnsupportedFeature,
+        std::string(compressionName(static_cast<Compression>(compression))) +
+            "-compressed channel, but this psd-core build has no ZIP support "
+            "(built with PSD_CORE_ENABLE_ZIP=OFF, or zlib was unavailable). "
+            "Configure with -DPSD_CORE_ENABLE_ZIP=ON and zlib installed, or "
+            "-DPSD_CORE_FETCH_ZLIB=ON to build a pinned zlib.",
+        offset);
+}
+#endif
 
 [[nodiscard]] bool fourccEquals(const std::array<char, 4>& code,
                                 std::string_view text) {
@@ -717,6 +746,14 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                     const std::uint64_t expected = detail::decodedChannelBytes(
                         dimensions.width, dimensions.height, header.depth,
                         blob.offset);
+#if !PSD_CORE_HAS_ZIP
+                    // Report the missing build feature before the memory
+                    // budget can mask it with a different failure.
+                    if (blob.compression == 2U || blob.compression == 3U) {
+                        throwZipNotBuilt(blob.compression,
+                                         blob.payloadOffset);
+                    }
+#endif
                     budget.charge(expected, blob.offset, path);
                     bool trailing = false;
                     std::vector<std::byte> bytes;
@@ -730,10 +767,15 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                             header.depth, header.isPsb(), blob.payloadOffset,
                             &trailing);
                     } else {
+#if PSD_CORE_HAS_ZIP
                         bytes = detail::decodeZipChannel(
                             blob.payload, dimensions.width, dimensions.height,
                             header.depth, blob.compression == 3U,
                             blob.payloadOffset, &trailing);
+#else
+                        throwZipNotBuilt(blob.compression,
+                                         blob.payloadOffset);
+#endif
                     }
                     if (trailing) {
                         diagnostics.add(
@@ -753,8 +795,8 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                             compressionName(
                                 static_cast<Compression>(blob.compression)) +
                             " compression, which this release does not decode "
-                            "(raw, RLE, ZIP, and ZIP with prediction are "
-                            "supported)",
+                            "(" +
+                            std::string(supportedCompressionText()) + ")",
                         blob.offset, path);
                 }
             }
@@ -1144,6 +1186,7 @@ parseComposite(Cursor& cursor, const Header& header,
                 header.width, header.height, header.depth, std::move(bytes));
         }
     } else if (compression == 2U || compression == 3U) {
+#if PSD_CORE_HAS_ZIP
         const std::uint64_t compositeBytes =
             checkedMul(planeBytes, header.channels, startOffset,
                        "merged composite size");
@@ -1173,6 +1216,9 @@ parseComposite(Cursor& cursor, const Header& header,
             image->channels[i].data = makeChannelData(
                 header.width, header.height, header.depth, std::move(plane));
         }
+#else
+        throwZipNotBuilt(compression, startOffset);
+#endif
     } else {
         for (const auto& channel : image->channels) {
             diagnostics.add(
@@ -1180,8 +1226,8 @@ parseComposite(Cursor& cursor, const Header& header,
                 std::string("merged composite channel ") +
                     std::to_string(channel.id) + " uses " +
                     compressionName(static_cast<Compression>(compression)) +
-                    " compression, which this release does not decode (raw, "
-                    "RLE, ZIP, and ZIP with prediction are supported)",
+                    " compression, which this release does not decode (" +
+                    std::string(supportedCompressionText()) + ")",
                 startOffset);
         }
         cursor.skip(cursor.remaining(), "undecoded composite data");
