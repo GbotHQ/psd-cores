@@ -1290,7 +1290,7 @@ def write_ae_corpus() -> None:
                 fields.append(
                     str(-1 if mask["real_default"] is None else mask["real_default"])
                 )
-                fields.append(mask["real_flags"])
+                fields.append(mask["real_flags"] or "-")
             lines.append("\t".join(fields))
         elif entry["kind"] == "channel":
             lines.append(
