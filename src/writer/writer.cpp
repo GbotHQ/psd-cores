@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "psd/writer.h"
 
+#include "codecs/channel_codec.h"
+#include "codecs/zip_codec.h"
 #include "model/text.h"
 #include "reader/byte_reader.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -207,8 +210,12 @@ void warn(Diagnostics* diagnostics, Severity severity, DiagnosticCode code,
 
 struct Settings {
     std::uint16_t version = 1;
+    /// Output sample depth (1, 8, 16, or 32).
     std::uint16_t depth = 8;
+    /// Document::header.depth, the depth of every decoded channel.
+    std::uint16_t sourceDepth = 8;
     bool isPsb = false;
+    bool convert = false;
     bool preserveUnknown = true;
     bool writeComposite = true;
     bool transparency = false;
@@ -270,16 +277,165 @@ struct Dimensions {
             static_cast<std::uint32_t>(height)};
 }
 
-[[nodiscard]] std::uint64_t channelBytes(const Dimensions& dimensions,
-                                         std::uint16_t depth) {
-    const std::uint64_t bytesPerSample =
-        depth == 16U ? 2U : (depth == 8U ? 1U : 0U);
-    if (bytesPerSample == 0U) {
+/// Bytes one sample occupies in the model: 1 for depth 1 and 8, 2 for 16,
+/// 4 for 32. A 1-bit sample is stored as one 0/1 byte, not as a packed bit.
+[[nodiscard]] std::uint32_t modelBytesPerSample(std::uint16_t depth) {
+    switch (depth) {
+    case 1U:
+    case 8U:
+        return 1U;
+    case 16U:
+        return 2U;
+    case 32U:
+        return 4U;
+    default:
         fail(ErrorCode::UnsupportedFeature,
-             "writer supports 8- and 16-bit channels only");
+             "unsupported sample depth " + std::to_string(depth) +
+                 " (1, 8, 16, and 32-bit samples are supported)");
     }
+}
+
+[[nodiscard]] std::uint64_t modelPlaneBytes(const Dimensions& dimensions,
+                                            std::uint16_t depth) {
     return static_cast<std::uint64_t>(dimensions.width) *
-           static_cast<std::uint64_t>(dimensions.height) * bytesPerSample;
+           static_cast<std::uint64_t>(dimensions.height) *
+           modelBytesPerSample(depth);
+}
+
+/// Stored (on-disk, uncompressed) row size. A 1-bit row is padded to a byte
+/// boundary.
+[[nodiscard]] std::uint64_t storedRowBytes(std::uint32_t width,
+                                           std::uint16_t depth) {
+    if (depth == 1U) {
+        return (static_cast<std::uint64_t>(width) + 7U) / 8U;
+    }
+    return static_cast<std::uint64_t>(width) * modelBytesPerSample(depth);
+}
+
+/// Whether WriteOptions::depth may be reached from a document depth.
+[[nodiscard]] bool conversionSupported(std::uint16_t from, std::uint16_t to) {
+    if (from == to) {
+        return true;
+    }
+    if ((from == 8U && to == 16U) || (from == 16U && to == 8U)) {
+        return true;
+    }
+    if (from == 32U && (to == 8U || to == 16U)) {
+        return true;
+    }
+    // 1-bit samples have no defined rescale, and widening to 32 bits would
+    // invent precision the source never had.
+    return false;
+}
+
+[[nodiscard]] std::uint16_t loadBe16(const std::byte* data) noexcept {
+    return static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(detail::byteToU8(data[0])) << 8U) |
+        static_cast<std::uint16_t>(detail::byteToU8(data[1])));
+}
+
+[[nodiscard]] std::uint32_t loadBe32(const std::byte* data) noexcept {
+    return (static_cast<std::uint32_t>(detail::byteToU8(data[0])) << 24U) |
+           (static_cast<std::uint32_t>(detail::byteToU8(data[1])) << 16U) |
+           (static_cast<std::uint32_t>(detail::byteToU8(data[2])) << 8U) |
+           static_cast<std::uint32_t>(detail::byteToU8(data[3]));
+}
+
+void storeBe16(std::byte* out, std::uint16_t value) noexcept {
+    out[0] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    out[1] = static_cast<std::byte>(value & 0xFFU);
+}
+
+/// Round a normalized 32-bit sample to an integer of `max`. Values outside
+/// [0, 1] clamp, so positive infinity becomes `max` and negative infinity
+/// becomes 0; NaN becomes 0. The rounding is the one documented on
+/// SampleConversion::Rescale.
+[[nodiscard]] std::uint32_t scaleFloat(float value, std::uint32_t max) {
+    if (std::isnan(value) || value <= 0.0F) {
+        return 0U;
+    }
+    if (value >= 1.0F) {
+        return max;
+    }
+    return static_cast<std::uint32_t>(
+        std::floor(static_cast<double>(value) * static_cast<double>(max) +
+                   0.5));
+}
+
+[[nodiscard]] std::vector<std::byte>
+rescaleSamples(std::span<const std::byte> source, const Dimensions& dimensions,
+               std::uint16_t from, std::uint16_t to) {
+    const std::size_t count =
+        static_cast<std::size_t>(dimensions.width) * dimensions.height;
+    const std::size_t outBytes = modelBytesPerSample(to);
+    std::vector<std::byte> output(count * outBytes);
+    for (std::size_t index = 0; index < count; ++index) {
+        if (from == 8U && to == 16U) {
+            // Exact: 255 maps to 65535 and 0 to 0.
+            const auto value = static_cast<std::uint16_t>(
+                detail::byteToU8(source[index]) * 257U);
+            storeBe16(output.data() + index * 2U, value);
+        } else if (from == 16U && to == 8U) {
+            // round(v * 255 / 65535), .5 up:
+            // (v + 128) / 257 has the same value and the same tie rule.
+            const std::uint16_t value = loadBe16(source.data() + index * 2U);
+            output[index] = static_cast<std::byte>(
+                (static_cast<std::uint32_t>(value) + 128U) / 257U);
+        } else if (from == 32U && to == 16U) {
+            const float value = std::bit_cast<float>(
+                loadBe32(source.data() + index * 4U));
+            storeBe16(output.data() + index * 2U,
+                      static_cast<std::uint16_t>(scaleFloat(value, 65535U)));
+        } else if (from == 32U && to == 8U) {
+            const float value = std::bit_cast<float>(
+                loadBe32(source.data() + index * 4U));
+            output[index] =
+                static_cast<std::byte>(scaleFloat(value, 255U));
+        } else {
+            fail(ErrorCode::UnsupportedFeature,
+                 "no sample conversion is defined from " +
+                     std::to_string(from) + "-bit to " + std::to_string(to) +
+                     "-bit data");
+        }
+    }
+    return output;
+}
+
+/// Pack one-\/zero samples into MSB-first bits, one row padded to a byte.
+[[nodiscard]] std::vector<std::byte>
+packBits1(std::span<const std::byte> samples, std::uint32_t width,
+          std::uint32_t height, const std::string& scope) {
+    if (static_cast<std::uint64_t>(samples.size()) !=
+        static_cast<std::uint64_t>(width) * height) {
+        fail(ErrorCode::Malformed,
+             scope + " holds " + std::to_string(samples.size()) +
+                 " samples, expected " +
+                 std::to_string(static_cast<std::uint64_t>(width) * height));
+    }
+    const std::size_t rowBytes =
+        static_cast<std::size_t>(storedRowBytes(width, 1U));
+    std::vector<std::byte> output(rowBytes * height, std::byte{0});
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const std::uint8_t value = detail::byteToU8(
+                samples[static_cast<std::size_t>(y) * width + x]);
+            if (value > 1U) {
+                fail(ErrorCode::Malformed,
+                     scope + " has a 1-bit sample value of " +
+                         std::to_string(value) +
+                         " (only 0 and 1 are defined); refusing to quantize "
+                         "it silently");
+            }
+            if (value != 0U) {
+                const std::size_t index =
+                    static_cast<std::size_t>(y) * rowBytes + x / 8U;
+                output[index] = static_cast<std::byte>(
+                    detail::byteToU8(output[index]) |
+                    static_cast<std::uint8_t>(0x80U >> (x % 8U)));
+            }
+        }
+    }
+    return output;
 }
 
 [[nodiscard]] std::vector<std::byte>
@@ -332,9 +488,7 @@ struct RlePayload {
 encodeRleRows(std::span<const std::byte> bytes, std::uint32_t width,
               std::uint32_t height, std::uint16_t depth, bool isPsb,
               const std::string& layerPath, std::int16_t channelId) {
-    const std::uint64_t bytesPerSample = depth == 16U ? 2U : 1U;
-    const std::uint64_t rowBytes = static_cast<std::uint64_t>(width) *
-                                   bytesPerSample;
+    const std::uint64_t rowBytes = storedRowBytes(width, depth);
     if (static_cast<std::uint64_t>(bytes.size()) != rowBytes * height) {
         fail(ErrorCode::Malformed,
              "channel " + std::to_string(channelId) +
@@ -373,66 +527,109 @@ struct PreparedChannel {
     std::vector<std::byte> stored; ///< compression field plus payload
 };
 
+/// Validate one model channel and produce the bytes the file stores for it
+/// (compression field plus payload) at the output depth.
+///
+/// The transform is explicit and never implicit: samples are only rescaled
+/// when WriteOptions::sampleConversion is Rescale, and the supported pairs are
+/// documented on SampleConversion. A 1-bit output is packed MSB-first into
+/// byte-padded rows; the model keeps one 0/1 byte per sample.
+[[nodiscard]] std::vector<std::byte>
+prepareSamples(const Channel& channel, const Dimensions& expected,
+               const Settings& settings, std::string_view compressionScope,
+               const std::string& layerPath) {
+    const std::string scope = std::string(compressionScope) + " channel " +
+                              std::to_string(channel.id);
+    const std::string where = layerPath.empty() ? "" : " in " + layerPath;
+    if (channel.data == nullptr) {
+        fail(ErrorCode::Malformed,
+             scope + " has no decoded sample data" + where);
+    }
+    const ChannelData& data = *channel.data;
+    if (data.depth != settings.sourceDepth) {
+        fail(ErrorCode::Malformed,
+             scope + " holds " + std::to_string(data.depth) +
+                 "-bit samples but the document depth is " +
+                 std::to_string(settings.sourceDepth) +
+                 "; the writer only converts the document depth" + where);
+    }
+    if (data.width != expected.width || data.height != expected.height) {
+        fail(ErrorCode::Malformed,
+             scope + " is " + std::to_string(data.width) + "x" +
+                 std::to_string(data.height) + ", expected " +
+                 std::to_string(expected.width) + "x" +
+                 std::to_string(expected.height) + where);
+    }
+    const std::uint64_t expectedBytes =
+        modelPlaneBytes(expected, data.depth);
+    if (static_cast<std::uint64_t>(data.bytes.size()) != expectedBytes) {
+        fail(ErrorCode::Malformed,
+             scope + " holds " + std::to_string(data.bytes.size()) +
+                 " sample bytes, expected " + std::to_string(expectedBytes) +
+                 where);
+    }
+    if (settings.depth != data.depth && !settings.convert) {
+        fail(ErrorCode::UnsupportedFeature,
+             "converting " + scope + " from " + std::to_string(data.depth) +
+                 "-bit to " + std::to_string(settings.depth) +
+                 "-bit is not performed implicitly; set "
+                 "WriteOptions::sampleConversion = SampleConversion::Rescale "
+                 "to request it" +
+                 where);
+    }
+    if (!conversionSupported(data.depth, settings.depth)) {
+        fail(ErrorCode::UnsupportedFeature,
+             "no sample conversion is defined from " +
+                 std::to_string(data.depth) + "-bit to " +
+                 std::to_string(settings.depth) + "-bit for " + scope +
+                 where);
+    }
+    if (settings.depth == 1U) {
+        return packBits1(
+            std::span<const std::byte>(data.bytes), data.width, data.height,
+            scope);
+    }
+    if (settings.depth == data.depth) {
+        return std::vector<std::byte>(data.bytes.begin(), data.bytes.end());
+    }
+    return rescaleSamples(std::span<const std::byte>(data.bytes), expected,
+                          data.depth, settings.depth);
+}
+
 [[nodiscard]] PreparedChannel
 prepareChannel(const Channel& channel, const Dimensions& expected,
                const Settings& settings, std::string_view compressionScope,
                const std::string& layerPath) {
-    if (channel.compression != 0U && channel.compression != 1U) {
+    if (!detail::channelCompressionSupported(settings.depth,
+                                              channel.compression)) {
         fail(ErrorCode::UnsupportedFeature,
              std::string(compressionScope) + " channel " +
                  std::to_string(channel.id) + " uses " +
                  compressionName(static_cast<Compression>(channel.compression)) +
-                 " compression; this writer supports raw and RLE" +
-                 (layerPath.empty() ? "" : " in " + layerPath));
-    }
-    if (channel.data == nullptr) {
-        fail(ErrorCode::Malformed,
-             std::string(compressionScope) + " channel " +
-                 std::to_string(channel.id) +
-                 " has no decoded sample data" +
-                 (layerPath.empty() ? "" : " in " + layerPath));
-    }
-    const ChannelData& data = *channel.data;
-    if (data.depth != settings.depth) {
-        fail(ErrorCode::Malformed,
-             std::string(compressionScope) + " channel " +
-                 std::to_string(channel.id) + " has depth " +
-                 std::to_string(data.depth) + " but the output depth is " +
+                 " compression, which is not defined for " +
                  std::to_string(settings.depth) +
-                 "; sample conversion is not implemented" +
+                 "-bit output (1-bit channels accept raw and RLE)" +
                  (layerPath.empty() ? "" : " in " + layerPath));
     }
-    if (data.width != expected.width || data.height != expected.height) {
-        fail(ErrorCode::Malformed,
-             std::string(compressionScope) + " channel " +
-                 std::to_string(channel.id) + " is " +
-                 std::to_string(data.width) + "x" +
-                 std::to_string(data.height) + ", expected " +
-                 std::to_string(expected.width) + "x" +
-                 std::to_string(expected.height) +
-                 (layerPath.empty() ? "" : " in " + layerPath));
-    }
-    const std::uint64_t expectedBytes =
-        channelBytes(expected, settings.depth);
-    if (static_cast<std::uint64_t>(data.bytes.size()) != expectedBytes) {
-        fail(ErrorCode::Malformed,
-             std::string(compressionScope) + " channel " +
-                 std::to_string(channel.id) + " holds " +
-                 std::to_string(data.bytes.size()) + " sample bytes, expected " +
-                 std::to_string(expectedBytes) +
-                 (layerPath.empty() ? "" : " in " + layerPath));
-    }
-
+    std::vector<std::byte> samples = prepareSamples(
+        channel, expected, settings, compressionScope, layerPath);
+    const std::uint32_t width = expected.width;
+    const std::uint32_t height = expected.height;
     ByteWriter stored;
     stored.u16(channel.compression);
     if (channel.compression == 0U) {
-        stored.raw(data.bytes);
-    } else {
-        const RlePayload rle = encodeRleRows(
-            std::span<const std::byte>(data.bytes), data.width, data.height,
-            data.depth, settings.isPsb, layerPath, channel.id);
+        stored.raw(samples);
+    } else if (channel.compression == 1U) {
+        const RlePayload rle =
+            encodeRleRows(std::span<const std::byte>(samples), width, height,
+                          settings.depth, settings.isPsb, layerPath,
+                          channel.id);
         stored.raw(rle.counts);
         stored.raw(rle.rows);
+    } else {
+        stored.raw(detail::encodeZipChannel(
+            std::span<const std::byte>(samples), width, height,
+            settings.depth, channel.compression == 3U, 0));
     }
     if (!settings.isPsb) {
         requireU32(stored.size(), "layer channel");
@@ -995,11 +1192,10 @@ buildLayerInfo(const std::vector<RecordRef>& records, const Settings& settings,
 
 void writeGlobalTags(const Document& document, const Settings& settings,
                      Diagnostics* diagnostics,
-                     const std::vector<std::byte>* layer16,
-                     ByteWriter& body) {
-    if (layer16 != nullptr && !layer16->empty()) {
-        appendTag(body, k8bim, {'L', 'r', '1', '6'}, *layer16,
-                  settings.isPsb, true);
+                     const std::vector<std::byte>* layerBlock,
+                     std::array<char, 4> layerKey, ByteWriter& body) {
+    if (layerBlock != nullptr && !layerBlock->empty()) {
+        appendTag(body, k8bim, layerKey, *layerBlock, settings.isPsb, true);
     }
     for (const auto& tag : document.globalAdditionalInfo) {
         if (isRegeneratedGlobalKey(tag.key)) {
@@ -1042,13 +1238,15 @@ buildLayerAndMask(const Document& document, const Settings& settings,
         layerInfo = buildLayerInfo(records, settings, diagnostics);
     }
 
+    // Photoshop stores 16- and 32-bit layer records in an Lr16/Lr32 tagged
+    // block and leaves the untagged layer info section empty. The reader
+    // accepts either location; writing the documented one keeps the output
+    // readable by Photoshop as well as psd-tools.
+    const bool taggedLayerInfo =
+        settings.depth == 16U || settings.depth == 32U;
     ByteWriter body;
-    if (!settings.isPsb && settings.depth == 16U) {
-        // 16-bit layer records belong in the Lr16 block; the main layer info
-        // section is empty.
-        body.u32(0);
-    } else if (settings.isPsb && settings.depth == 16U) {
-        body.u64(0);
+    if (taggedLayerInfo) {
+        writeLength(body, 0, settings.isPsb, "layer info section");
     } else if (layerInfo.empty()) {
         writeLength(body, 0, settings.isPsb, "layer info section");
     } else {
@@ -1061,9 +1259,14 @@ buildLayerAndMask(const Document& document, const Settings& settings,
                   "global layer mask data");
     body.raw(document.globalLayerMaskInfo);
 
-    const bool useLr16 = settings.depth == 16U && !layerInfo.empty();
+    const bool useTaggedLayerInfo =
+        taggedLayerInfo && !layerInfo.empty();
+    const std::array<char, 4> layerKey =
+        settings.depth == 32U ? std::array<char, 4>{'L', 'r', '3', '2'}
+                              : std::array<char, 4>{'L', 'r', '1', '6'};
     writeGlobalTags(document, settings, diagnostics,
-                    useLr16 ? &layerInfo : nullptr, body);
+                    useTaggedLayerInfo ? &layerInfo : nullptr, layerKey,
+                    body);
 
     if (!settings.isPsb) {
         requireU32(body.size(), "layer and mask section");
@@ -1163,56 +1366,6 @@ buildImageResources(const Document& document, const Settings& settings,
     return body.take();
 }
 
-[[nodiscard]] std::vector<std::int16_t>
-compositeChannelIds(const Header& header) {
-    const std::uint16_t base = header.colorChannels();
-    std::vector<std::int16_t> ids;
-    ids.reserve(header.channels);
-    for (std::uint16_t index = 0; index < header.channels; ++index) {
-        if (index < base) {
-            ids.push_back(static_cast<std::int16_t>(index));
-        } else if (index == base) {
-            ids.push_back(-1);
-        } else {
-            ids.push_back(static_cast<std::int16_t>(index));
-        }
-    }
-    return ids;
-}
-
-void validateCompositeChannel(const Channel& channel, std::size_t index,
-                              const Settings& settings, const Header& header) {
-    const std::string scope =
-        "composite channel " + std::to_string(index) + " (id " +
-        std::to_string(channel.id) + ")";
-    if (channel.data == nullptr) {
-        fail(ErrorCode::Malformed,
-             scope + " has no decoded sample data");
-    }
-    const ChannelData& data = *channel.data;
-    if (data.depth != settings.depth) {
-        fail(ErrorCode::Malformed,
-             scope + " has depth " + std::to_string(data.depth) +
-                 " but the output depth is " + std::to_string(settings.depth) +
-                 "; sample conversion is not implemented");
-    }
-    if (data.width != header.width || data.height != header.height) {
-        fail(ErrorCode::Malformed,
-             scope + " is " + std::to_string(data.width) + "x" +
-                 std::to_string(data.height) + ", expected " +
-                 std::to_string(header.width) + "x" +
-                 std::to_string(header.height));
-    }
-    const Dimensions dimensions{header.width, header.height};
-    const std::uint64_t expectedBytes =
-        channelBytes(dimensions, settings.depth);
-    if (static_cast<std::uint64_t>(data.bytes.size()) != expectedBytes) {
-        fail(ErrorCode::Malformed,
-             scope + " holds " + std::to_string(data.bytes.size()) +
-                 " sample bytes, expected " + std::to_string(expectedBytes));
-    }
-}
-
 void writeComposite(ByteWriter& out, const Document& document,
                     const Settings& settings) {
     if (!settings.writeComposite) {
@@ -1224,11 +1377,14 @@ void writeComposite(ByteWriter& out, const Document& document,
              "the merged image data or set writeComposite=false");
     }
     const ImageData& image = *document.composite;
-    if (image.compression != 0U && image.compression != 1U) {
+    const std::uint16_t compression = image.compression;
+    if (!detail::channelCompressionSupported(settings.depth, compression)) {
         fail(ErrorCode::UnsupportedFeature,
              std::string("merged image uses ") +
-                 compressionName(static_cast<Compression>(image.compression)) +
-                 " compression; this writer supports raw and RLE");
+                 compressionName(static_cast<Compression>(compression)) +
+                 " compression, which is not defined for " +
+                 std::to_string(settings.depth) +
+                 "-bit output (1-bit channels accept raw and RLE)");
     }
     if (image.channels.size() !=
         static_cast<std::size_t>(document.header.channels)) {
@@ -1238,7 +1394,11 @@ void writeComposite(ByteWriter& out, const Document& document,
                  std::to_string(document.header.channels));
     }
     const std::vector<std::int16_t> expectedIds =
-        compositeChannelIds(document.header);
+        psd::compositeChannelIds(document.header);
+    const Dimensions dimensions{document.header.width,
+                                document.header.height};
+    std::vector<std::vector<std::byte>> planes;
+    planes.reserve(image.channels.size());
     for (std::size_t index = 0; index < image.channels.size(); ++index) {
         if (image.channels[index].id != expectedIds[index]) {
             fail(ErrorCode::Malformed,
@@ -1247,32 +1407,56 @@ void writeComposite(ByteWriter& out, const Document& document,
                      ", expected " + std::to_string(expectedIds[index]) +
                      " for this header");
         }
-        validateCompositeChannel(image.channels[index], index, settings,
-                                 document.header);
+        planes.push_back(prepareSamples(
+            image.channels[index], dimensions, settings,
+            std::string("composite channel ") + std::to_string(index) + " (id " +
+                std::to_string(image.channels[index].id) + ")",
+            {}));
     }
 
-    out.u16(image.compression);
-    if (image.compression == 0U) {
-        for (const auto& channel : image.channels) {
-            out.raw(channel.data->bytes);
+    out.u16(compression);
+    if (compression == 0U) {
+        for (const auto& plane : planes) {
+            out.raw(plane);
+        }
+        return;
+    }
+    if (compression == 1U) {
+        std::vector<RlePayload> encoded;
+        encoded.reserve(planes.size());
+        for (std::size_t index = 0; index < planes.size(); ++index) {
+            encoded.push_back(encodeRleRows(
+                std::span<const std::byte>(planes[index]),
+                document.header.width, document.header.height, settings.depth,
+                settings.isPsb, "composite",
+                image.channels[index].id));
+        }
+        for (const auto& payload : encoded) {
+            out.raw(payload.counts);
+        }
+        for (const auto& payload : encoded) {
+            out.raw(payload.rows);
         }
         return;
     }
 
-    std::vector<RlePayload> encoded;
-    encoded.reserve(image.channels.size());
-    for (const auto& channel : image.channels) {
-        encoded.push_back(encodeRleRows(
-            std::span<const std::byte>(channel.data->bytes),
-            document.header.width, document.header.height, settings.depth,
-            settings.isPsb, "composite", channel.id));
+    // One zlib stream covering every plane: the framing psd-tools writes and
+    // the reader prefers. Prediction runs over height * channels rows, and
+    // because each plane starts on a row boundary that is identical to
+    // filtering every plane separately.
+    ByteWriter joined;
+    for (const auto& plane : planes) {
+        joined.raw(plane);
     }
-    for (const auto& payload : encoded) {
-        out.raw(payload.counts);
+    std::vector<std::byte> stream = joined.take();
+    if (compression == 3U) {
+        detail::applyZipPrediction(
+            std::span<std::byte>(stream), document.header.width,
+            static_cast<std::uint64_t>(document.header.height) *
+                image.channels.size(),
+            settings.depth, 0);
     }
-    for (const auto& payload : encoded) {
-        out.raw(payload.rows);
-    }
+    out.raw(detail::encodeZlibStream(stream, 0, "merged composite ZIP data"));
 }
 
 [[nodiscard]] Settings validateDocument(const Document& document,
@@ -1296,14 +1480,21 @@ void writeComposite(ByteWriter& out, const Document& document,
              "document header version " + std::to_string(header.version) +
                  " is not 1 or 2");
     }
-    if (header.colorMode !=
-            static_cast<std::uint16_t>(ColorMode::RGB) &&
-        header.colorMode !=
-            static_cast<std::uint16_t>(ColorMode::Grayscale)) {
+    if (!isKnownColorMode(header.colorMode)) {
         fail(ErrorCode::UnsupportedFeature,
+             "unknown color mode " + std::to_string(header.colorMode) +
+                 " (the PSD specification defines 0 = bitmap, 1 = grayscale, "
+                 "2 = indexed, 3 = RGB, 4 = CMYK, 7 = multichannel, "
+                 "8 = duotone, 9 = Lab)");
+    }
+    if (!colorModeAllowsDepth(header.mode(), header.depth)) {
+        fail(ErrorCode::InvalidHeader,
              std::string("writing color mode '") +
-                 colorModeName(header.mode()) +
-                 "' is not implemented (RGB and grayscale only)");
+                 colorModeName(header.mode()) + "' at " +
+                 std::to_string(header.depth) +
+                 "-bit is not defined: bitmap documents store 1-bit samples, "
+                 "indexed documents store 8-bit palette indices, and the "
+                 "other modes store 8, 16, or 32-bit samples");
     }
     if (header.width == 0U || header.height == 0U ||
         header.width > settings.maxDimension ||
@@ -1326,26 +1517,45 @@ void writeComposite(ByteWriter& out, const Document& document,
                  std::to_string(header.colorChannels()) +
                  " color channels required by the mode");
     }
-    if (header.depth != 8U && header.depth != 16U && header.depth != 32U) {
-        fail(ErrorCode::UnsupportedFeature,
-             "unsupported document depth " + std::to_string(header.depth) +
-                 " (this writer supports 8 and 16-bit documents)");
-    }
-
     const std::uint16_t outputDepth =
         options.depth == 0U ? header.depth : options.depth;
-    if (options.depth != 0U && options.depth != header.depth) {
-        fail(ErrorCode::UnsupportedFeature,
-             "depth conversion from " + std::to_string(header.depth) + "-bit "
-                 "to " + std::to_string(options.depth) +
-                 "-bit is not implemented");
-    }
-    if (outputDepth != 8U && outputDepth != 16U) {
-        fail(ErrorCode::UnsupportedFeature,
-             "writing " + std::to_string(outputDepth) +
-                 "-bit documents is not implemented (8 and 16-bit only)");
-    }
+    settings.sourceDepth = header.depth;
     settings.depth = outputDepth;
+    settings.convert = options.sampleConversion == SampleConversion::Rescale;
+    if (!colorModeAllowsDepth(header.mode(), outputDepth)) {
+        fail(ErrorCode::UnsupportedFeature,
+             "cannot write color mode '" +
+                 std::string(colorModeName(header.mode())) + "' at " +
+                 std::to_string(outputDepth) +
+                 "-bit: bitmap documents store 1-bit samples, indexed "
+                 "documents store 8-bit palette indices, and the other modes "
+                 "store 8, 16, or 32-bit samples");
+    }
+    if (outputDepth != header.depth) {
+        if (!settings.convert) {
+            fail(ErrorCode::UnsupportedFeature,
+                 "depth conversion from " + std::to_string(header.depth) +
+                     "-bit to " + std::to_string(outputDepth) +
+                     "-bit is not performed implicitly; set "
+                     "WriteOptions::sampleConversion = "
+                     "SampleConversion::Rescale to request it");
+        }
+        if (!conversionSupported(header.depth, outputDepth)) {
+            fail(ErrorCode::UnsupportedFeature,
+                 "no sample conversion is defined from " +
+                     std::to_string(header.depth) + "-bit to " +
+                     std::to_string(outputDepth) +
+                     "-bit (8 <-> 16 and 32 -> 8/16 are supported)");
+        }
+    }
+    if (header.mode() == ColorMode::Indexed &&
+        document.colorModeData.size() < 768U) {
+        fail(ErrorCode::Malformed,
+             "indexed document needs a 768-byte color table in "
+             "Document::colorModeData (256 red, 256 green, 256 blue bytes); "
+             "it holds " +
+                 std::to_string(document.colorModeData.size()) + " bytes");
+    }
 
     settings.transparency =
         document.mergedTransparency ||
@@ -1366,10 +1576,39 @@ void writeComposite(ByteWriter& out, const Document& document,
     return settings;
 }
 
+void reportColorModeDataOnWrite(const Document& document,
+                                Diagnostics* diagnostics) {
+    if (diagnostics == nullptr) {
+        return;
+    }
+    const ColorMode mode = document.header.mode();
+    const std::size_t size = document.colorModeData.size();
+    if (mode == ColorMode::Duotone) {
+        diagnostics->add(
+            Severity::Info, DiagnosticCode::UnsupportedColorMode,
+            "duotone ink and tone-curve data (" + std::to_string(size) +
+                " bytes) is written verbatim from Document::colorModeData; "
+                "it is not interpreted");
+    } else if (mode == ColorMode::Indexed && size > 768U) {
+        diagnostics->add(
+            Severity::Info, DiagnosticCode::InvalidValue,
+            std::to_string(size - 768U) +
+                " bytes after the 768-byte indexed color table are written "
+                "verbatim");
+    } else if (mode != ColorMode::Indexed && size != 0U) {
+        diagnostics->add(
+            Severity::Info, DiagnosticCode::UnsupportedColorMode,
+            "color mode data of " + std::to_string(size) +
+                " bytes is written verbatim and is not interpreted for " +
+                std::string(colorModeName(mode)) + " mode");
+    }
+}
+
 [[nodiscard]] std::vector<std::byte>
 encodeDocument(const Document& document, const WriteOptions& options,
                Diagnostics* diagnostics) {
     const Settings settings = validateDocument(document, options);
+    reportColorModeDataOnWrite(document, diagnostics);
     const Header& header = document.header;
 
     ByteWriter file;

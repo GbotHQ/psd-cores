@@ -23,7 +23,7 @@ from PIL import Image
 from psd_tools import PSDImage
 from psd_tools.api.layers import Group, PixelLayer
 from psd_tools.compression import decode_prediction, encode_prediction
-from psd_tools.constants import BlendMode, Compression, Tag
+from psd_tools.constants import BlendMode, ColorMode, Compression, Tag
 from psd_tools.psd.layer_and_mask import LayerInfo, LayerInfoBlock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -334,6 +334,994 @@ def make_zip_composite() -> None:
     psd.save(OUT / "zip_composite.psd")
 
 
+
+# --- Additional color modes, depths, and compression ----------------------
+#
+# The fixtures in this section are written byte-for-byte by this script rather
+# than through psd-tools' writer, because psd-tools cannot express every mode
+# and depth combination (a multichannel document with three color planes, a
+# bitmap layer, a 16-bit CMYK document). Every file is then opened with
+# psd-tools and every stored plane is compared with the source array before its
+# ground-truth hash is recorded, so the C++ tests compare against psd-tools'
+# independent decoder and against the arrays that were written.
+
+MODE_SOURCES: list[dict] = []
+AE_CORPUS: list[dict] = []
+
+
+def be16(value: int) -> bytes:
+    return struct.pack(">H", value & 0xFFFF)
+
+
+def be32(value: int) -> bytes:
+    return struct.pack(">I", value & 0xFFFFFFFF)
+
+
+def si32(value: int) -> bytes:
+    return struct.pack(">i", value)
+
+
+def packbits_row(row: bytes) -> bytes:
+    """Apple PackBits, the RLE row encoding PSD uses."""
+    out = bytearray()
+    position = 0
+    while position < len(row):
+        run = 1
+        while (
+            position + run < len(row)
+            and run < 128
+            and row[position + run] == row[position]
+        ):
+            run += 1
+        if run >= 3:
+            out.append((1 - run) & 0xFF)
+            out.append(row[position])
+            position += run
+            continue
+        start = position
+        literal = 0
+        while position < len(row) and literal < 128:
+            next_run = 1
+            while (
+                position + next_run < len(row)
+                and next_run < 128
+                and row[position + next_run] == row[position]
+            ):
+                next_run += 1
+            if next_run >= 3:
+                break
+            position += 1
+            literal += 1
+        out.append(literal - 1)
+        out.extend(row[start : start + literal])
+    return bytes(out)
+
+
+def row_bytes_for(width: int, depth: int) -> int:
+    if depth == 1:
+        return (width + 7) // 8
+    return width * depth // 8
+
+
+def plane_bytes_for(plane, width: int, height: int, depth: int) -> bytes:
+    """Stored row-major bytes for one plane of a source array."""
+    if depth == 1:
+        out = bytearray(row_bytes_for(width, 1) * height)
+        for y in range(height):
+            for x in range(width):
+                if int(plane[y][x]):
+                    out[y * row_bytes_for(width, 1) + x // 8] |= 0x80 >> (x % 8)
+        return bytes(out)
+    if depth == 8:
+        return np.asarray(plane).astype(np.uint8).tobytes()
+    if depth == 16:
+        return np.asarray(plane).astype(">u2").tobytes()
+    return np.asarray(plane).astype(">f4").tobytes()
+
+
+def expanded_samples(stored: bytes, width: int, height: int, depth: int) -> bytes:
+    """The bytes psd-core exposes: 1-bit rows expanded to one 0/1 byte each."""
+    if depth != 1:
+        return stored
+    row = row_bytes_for(width, 1)
+    out = bytearray(width * height)
+    for y in range(height):
+        for x in range(width):
+            out[y * width + x] = (stored[y * row + x // 8] >> (7 - x % 8)) & 1
+    return bytes(out)
+
+
+def pack_rows(data: bytes, width: int, height: int, depth: int) -> list[bytes]:
+    size = row_bytes_for(width, depth)
+    return [data[y * size : (y + 1) * size] for y in range(height)]
+
+
+def compress_planes(
+    planes: list[bytes],
+    width: int,
+    height: int,
+    depth: int,
+    compression: Compression,
+    version: int,
+    prediction: bool = False,
+) -> bytes:
+    """Payload after the 2-byte compression field for a layer or the merged data."""
+    joined = b"".join(planes)
+    if compression == Compression.RAW:
+        return joined
+    if compression == Compression.RLE:
+        rows = []
+        for plane in planes:
+            rows.extend(pack_rows(plane, width, height, depth))
+        entries = b"".join(
+            struct.pack(">I" if version == 2 else ">H", len(packbits_row(row)))
+            for row in rows
+        )
+        return entries + b"".join(packbits_row(row) for row in rows)
+    encoded = joined
+    if prediction:
+        encoded = encode_prediction(joined, width, height * len(planes), depth)
+    return zlib.compress(encoded)
+
+
+def channel_payload(
+    plane: bytes,
+    width: int,
+    height: int,
+    depth: int,
+    compression: Compression,
+    version: int,
+) -> bytes:
+    prediction = compression == Compression.ZIP_WITH_PREDICTION
+    return be16(compression) + compress_planes(
+        [plane], width, height, depth, compression, version, prediction
+    )
+
+
+def luni(name: str) -> bytes:
+    encoded = name.encode("utf-16-be")
+    return be32(len(encoded) // 2) + encoded
+
+
+def layer_record_bytes(
+    rect: tuple[int, int, int, int],
+    channels: list[tuple[int, bytes]],
+    name: str,
+    blend: bytes = b"norm",
+    opacity: int = 255,
+    clipping: int = 0,
+    flags: int = 0,
+    mask: dict | None = None,
+    tags: list[tuple[bytes, bytes]] | None = None,
+    version: int = 1,
+) -> bytes:
+    top, left, bottom, right = rect
+    out = bytearray()
+    out += si32(top) + si32(left) + si32(bottom) + si32(right)
+    out += be16(len(channels))
+    for channel_id, payload in channels:
+        out += struct.pack(">h", channel_id)
+        out += struct.pack(">Q" if version == 2 else ">I", len(payload))
+    out += b"8BIM" + blend
+    out += bytes([opacity, clipping, flags, 0])
+    extra = bytearray()
+    if mask is None:
+        extra += be32(0)
+    else:
+        mask_block = bytearray()
+        mask_block += si32(mask["top"]) + si32(mask["left"])
+        mask_block += si32(mask["bottom"]) + si32(mask["right"])
+        mask_block += bytes([mask.get("default", 0), mask.get("flags", 0)])
+        if mask.get("real"):
+            mask_block += bytes(
+                [mask.get("real_flags", 0), mask.get("real_default", 0)]
+            )
+            mask_block += si32(mask["real_top"]) + si32(mask["real_left"])
+            mask_block += si32(mask["real_bottom"]) + si32(mask["real_right"])
+        extra += be32(len(mask_block)) + mask_block
+    extra += be32(0)  # blending ranges
+    raw_name = name.encode("macroman")
+    extra.append(len(raw_name))
+    extra += raw_name
+    extra += b"\x00" * ((4 - (1 + len(raw_name)) % 4) % 4)
+    for key, data in tags or []:
+        extra += b"8BIM" + key + be32(len(data)) + data
+        if len(data) % 2:
+            extra += b"\x00"
+    if len(extra) % 2:
+        extra.append(0)
+    out += be32(len(extra)) + extra
+    return bytes(out)
+
+
+def build_psd(
+    name: str,
+    width: int,
+    height: int,
+    depth: int,
+    color_mode: ColorMode,
+    channels: int,
+    color_mode_data: bytes,
+    layers: list[tuple[bytes, list[bytes]]],
+    composite_planes: list[bytes],
+    compression: Compression,
+    version: int = 1,
+) -> None:
+    """Write a complete PSD/PSB whose layer records are already serialized."""
+    if version == 2:
+        header = b"8BPS" + be16(2) + b"\x00" * 6
+        header += be16(channels) + be32(height) + be32(width)
+        header += be16(depth) + be16(int(color_mode))
+        data = bytearray(header)
+        data += be32(len(color_mode_data)) + color_mode_data
+        data += be32(0)  # image resources
+        layer_info = bytearray()
+        layer_info += struct.pack(">h", len(layers))
+        for record, _ in layers:
+            layer_info += record
+        for _, payloads in layers:
+            for payload in payloads:
+                layer_info += payload
+        if len(layer_info) % 4:
+            layer_info += b"\x00" * (4 - len(layer_info) % 4)
+        body = bytearray()
+        body += struct.pack(">Q", len(layer_info)) + layer_info
+        body += be32(0)  # global layer mask info
+        data += struct.pack(">Q", len(body)) + body
+    else:
+        header = b"8BPS" + be16(1) + b"\x00" * 6
+        header += be16(channels) + be32(height) + be32(width)
+        header += be16(depth) + be16(int(color_mode))
+        data = bytearray(header)
+        data += be32(len(color_mode_data)) + color_mode_data
+        data += be32(0)  # image resources
+        layer_info = bytearray()
+        if layers:
+            layer_info += struct.pack(">h", len(layers))
+            for record, _ in layers:
+                layer_info += record
+            for _, payloads in layers:
+                for payload in payloads:
+                    layer_info += payload
+            if len(layer_info) % 4:
+                layer_info += b"\x00" * (4 - len(layer_info) % 4)
+        body = bytearray()
+        if layers:
+            body += be32(len(layer_info)) + layer_info
+        else:
+            body += be32(0)
+        body += be32(0)  # global layer mask info
+        data += be32(len(body)) + body
+    data += be16(compression)
+    data += compress_planes(
+        composite_planes,
+        width,
+        height,
+        depth,
+        compression,
+        version,
+        compression == Compression.ZIP_WITH_PREDICTION,
+    )
+    write(name, bytes(data))
+
+
+def verify_layer_channels(
+    layer, file: str, depth: int, expected: dict[int, tuple[bytes, int, int]]
+) -> None:
+    """Compare psd-tools' per-channel decode with the source planes."""
+    for info, data in zip(layer._record.channel_info, layer._channels):
+        channel_id = int(info.id)
+        if channel_id not in expected:
+            continue
+        plane, width, height = expected[channel_id]
+        stored = plane_bytes_for(plane, width, height, depth)
+        if len(data.data) == 0:
+            assert stored == b"", f"{file}: channel {channel_id} unexpectedly empty"
+            continue
+        decoded = data.get_data(width, height, depth, 1)
+        assert decoded == stored, f"{file}: {layer.name} channel {channel_id}"
+        MODE_SOURCES.append(
+            {
+                "owner": "layer",
+                "file": file,
+                "layer": layer.name,
+                "channel": channel_id,
+                "width": width,
+                "height": height,
+                "depth": depth,
+                "fnv1a64": fnv1a64(expanded_samples(stored, width, height, depth)),
+            }
+        )
+
+
+def write_mode_sources() -> None:
+    lines = [
+        "# psd-core color-mode fixture sources -- generated by tools/generate_fixtures.py",
+        "# Columns: owner file layer channel width height depth fnv1a64",
+        "# owner is 'composite' or 'layer'. The hash covers the channel samples",
+        "# psd-core exposes: native big-endian 8/16-bit or binary32 bytes, with",
+        "# 1-bit rows expanded to one 0/1 byte per sample.",
+    ]
+    key = lambda entry: (
+        entry["file"],
+        entry["layer"] or "",
+        entry["channel"],
+    )
+    for entry in sorted(MODE_SOURCES, key=key):
+        lines.append(
+            "%s %s %s %d %d %d %d %016x"
+            % (
+                entry["owner"],
+                entry["file"],
+                entry["layer"] or "-",
+                entry["channel"],
+                entry["width"],
+                entry["height"],
+                entry["depth"],
+                entry["fnv1a64"],
+            )
+        )
+    (OUT / "mode_sources.txt").write_text("\n".join(lines) + "\n")
+
+
+def source_plane(width: int, height: int, depth: int, seed: int):
+    """Deterministic source plane with values that exercise native sample types."""
+    if depth == 1:
+        plane = np.zeros((height, width), dtype=np.uint8)
+        for y in range(height):
+            for x in range(width):
+                plane[y, x] = (x * 3 + y * 5 + seed) % 2
+        return plane
+    if depth == 8:
+        plane = np.zeros((height, width), dtype=np.uint8)
+        for y in range(height):
+            for x in range(width):
+                plane[y, x] = (x * 67 + y * 29 + seed * 37) & 0xFF
+        return plane
+    if depth == 16:
+        plane = np.zeros((height, width), dtype=np.uint16)
+        for y in range(height):
+            for x in range(width):
+                plane[y, x] = (x * 12007 + y * 4001 + seed * 6553) % 65536
+        return plane
+    plane = np.zeros((height, width), dtype=np.float32)
+    for y in range(height):
+        for x in range(width):
+            # Includes over-range and negative values: a reader must not clamp.
+            plane[y, x] = ((x * 5 + y * 3 + seed * 7) % 29) / 8.0 - 0.5
+    return plane
+
+
+def mode_fixture(
+    name: str,
+    color_mode: ColorMode,
+    width: int,
+    height: int,
+    depth: int,
+    color_channels: int,
+    alpha: bool,
+    compression: Compression,
+    color_mode_data: bytes = b"",
+    version: int = 1,
+    layers: int = 1,
+) -> None:
+    """One document with the given mode, depth, and layer/composite compression."""
+    channels = color_channels + (1 if alpha else 0)
+    composite_planes = [
+        plane_bytes_for(
+            source_plane(width, height, depth, 10 + index), width, height, depth
+        )
+        for index in range(channels)
+    ]
+    records = []
+    verifications = []
+    for layer_index in range(layers):
+        array = np.stack(
+            [
+                source_plane(width, height, depth, 40 + layer_index * 10 + index)
+                for index in range(channels)
+            ],
+            axis=2,
+        )
+        ids = list(range(color_channels)) + ([-1] if alpha else [])
+        layer_channels = []
+        for index, channel_id in enumerate(ids):
+            payload = channel_payload(
+                plane_bytes_for(array[:, :, index], width, height, depth),
+                width,
+                height,
+                depth,
+                compression,
+                version,
+            )
+            layer_channels.append((channel_id, payload))
+        records.append(
+            (
+                layer_record_bytes(
+                    (0, 0, height, width),
+                    layer_channels,
+                    f"Channel{layer_index}",
+                    tags=[(b"lyid", be32(200 + layer_index))],
+                    version=version,
+                ),
+                [payload for _, payload in layer_channels],
+            )
+        )
+        verifications.append((array, ids))
+    build_psd(
+        name,
+        width,
+        height,
+        depth,
+        color_mode,
+        channels,
+        color_mode_data,
+        records,
+        composite_planes,
+        compression,
+        version,
+    )
+
+    psd = PSDImage.open(OUT / name)
+    header = psd._record.header
+    assert (
+        header.width,
+        header.height,
+        header.depth,
+        int(header.color_mode),
+        header.channels,
+    ) == (width, height, depth, int(color_mode), channels), f"{name}: header"
+    decoded = psd._record.image_data.get_data(header)
+    assert len(decoded) == channels, f"{name}: composite plane count"
+    ids = list(range(color_channels)) + ([-1] if alpha else [])
+    for index, plane in enumerate(composite_planes):
+        assert decoded[index] == plane, f"{name}: composite plane {index}"
+        MODE_SOURCES.append(
+            {
+                "owner": "composite",
+                "file": name,
+                "layer": "",
+                "channel": ids[index],
+                "width": width,
+                "height": height,
+                "depth": depth,
+                "fnv1a64": fnv1a64(expanded_samples(plane, width, height, depth)),
+            }
+        )
+    by_name = {layer.name: layer for layer in psd}
+    for layer_index, (array, plane_ids) in enumerate(verifications):
+        layer = by_name[f"Channel{layer_index}"]
+        expected = {}
+        for index, channel_id in enumerate(plane_ids):
+            expected[channel_id] = (array[:, :, index], width, height)
+        verify_layer_channels(layer, name, depth, expected)
+
+
+def make_color_mode_fixtures() -> None:
+    palette = bytes(range(256)) + bytes((i * 3) & 0xFF for i in range(256)) + bytes(
+        255 - i for i in range(256)
+    )
+    mode_fixture("cmyk8_raw.psd", ColorMode.CMYK, 4, 3, 8, 4, False, Compression.RAW)
+    mode_fixture(
+        "cmyk8_rle.psd", ColorMode.CMYK, 7, 5, 8, 4, True, Compression.RLE
+    )
+    mode_fixture(
+        "cmyk8_zip.psd", ColorMode.CMYK, 6, 4, 8, 4, False, Compression.ZIP
+    )
+    mode_fixture(
+        "cmyk16_zip.psd",
+        ColorMode.CMYK,
+        5,
+        4,
+        16,
+        4,
+        True,
+        Compression.ZIP_WITH_PREDICTION,
+    )
+    mode_fixture("lab8_rle.psd", ColorMode.LAB, 6, 5, 8, 3, True, Compression.RLE)
+    mode_fixture(
+        "lab32_raw.psd", ColorMode.LAB, 5, 3, 32, 3, False, Compression.RAW
+    )
+    mode_fixture(
+        "indexed8_rle.psd",
+        ColorMode.INDEXED,
+        9,
+        4,
+        8,
+        1,
+        False,
+        Compression.RLE,
+        color_mode_data=palette,
+    )
+    mode_fixture(
+        "duotone8_raw.psd",
+        ColorMode.DUOTONE,
+        6,
+        3,
+        8,
+        1,
+        False,
+        Compression.RAW,
+        color_mode_data=b"\x00\x00\x00\x01" + bytes(range(1, 49)),
+    )
+    mode_fixture(
+        "multichannel8_raw.psd",
+        ColorMode.MULTICHANNEL,
+        5,
+        4,
+        8,
+        3,
+        False,
+        Compression.RAW,
+    )
+    mode_fixture(
+        "multichannel16_rle.psd",
+        ColorMode.MULTICHANNEL,
+        6,
+        3,
+        16,
+        4,
+        False,
+        Compression.RLE,
+    )
+    mode_fixture(
+        "bitmap1_raw.psd", ColorMode.BITMAP, 10, 4, 1, 1, False, Compression.RAW
+    )
+    mode_fixture(
+        "bitmap1_rle.psd", ColorMode.BITMAP, 13, 5, 1, 1, False, Compression.RLE
+    )
+
+
+def make_mode_malformed() -> None:
+    """Malformed and ambiguous inputs for the new modes."""
+    palette = bytes(range(256)) * 3
+    mode_fixture(
+        "indexed8_short_palette.psd",
+        ColorMode.INDEXED,
+        4,
+        3,
+        8,
+        1,
+        False,
+        Compression.RAW,
+        color_mode_data=palette[:12],
+    )
+    data = (OUT / "duotone8_raw.psd").read_bytes()
+    patched = bytearray(data)
+    # Color mode data length at offset 26; replace the 52 bytes of tone data
+    # with a short opaque payload that cannot be a valid tone curve.
+    length = struct.unpack_from(">I", patched, 26)[0]
+    patched[30 : 30 + length] = (
+        b"\x00\x00\x00\x01" + b"\xff\x13\x37\x11" + b"\x00" * (length - 8)
+    )
+    write("duotone8_bad_curve.psd", bytes(patched))
+
+    data = (OUT / "bitmap1_raw.psd").read_bytes()
+    write("bitmap1_bad_depth.psd", patch(data, [(22, be16(8))]))
+    data = (OUT / "indexed8_rle.psd").read_bytes()
+    write("indexed8_bad_depth.psd", patch(data, [(22, be16(16))]))
+    data = (OUT / "cmyk8_raw.psd").read_bytes()
+    write("cmyk8_bad_channels.psd", patch(data, [(12, be16(2))]))
+    data = (OUT / "multichannel8_raw.psd").read_bytes()
+    write("multichannel8_bad_depth.psd", patch(data, [(22, be16(1))]))
+    data = (OUT / "cmyk8_raw.psd").read_bytes()
+    write("unknown_mode.psd", patch(data, [(24, be16(5))]))
+
+    # A bitmap-mode document whose merged data and layer channel claim ZIP
+    # compression: the bits have no defined ZIP packing, so the reader reports
+    # a diagnostic and leaves both undecoded rather than guessing.
+    data = (OUT / "bitmap1_raw.psd").read_bytes()
+    offset = image_data_offset(data)
+    layer_channel = next(
+        record
+        for record in layer_channel_records(data)
+        if record["id"] == 0 and record["payload_len"] > 0
+    )
+    write(
+        "bitmap1_zip.psd",
+        patch(
+            data,
+            [
+                (offset, be16(Compression.ZIP)),
+                (layer_channel["payload"] - 2, be16(Compression.ZIP)),
+            ],
+        ),
+    )
+
+    # Color mode data always has a 32-bit length, even in PSB. A length past
+    # the end of the file must be reported as truncation, not allocated.
+    data = (OUT / "indexed8_rle.psd").read_bytes()
+    write(
+        "indexed8_bad_palette_length.psd",
+        patch(data, [(26, struct.pack(">I", 0x7FFFFFFF))]),
+    )
+
+    # A PSB whose layer-channel length claims more bytes than the section holds.
+    base = (OUT / "rgb8_rle.psb").read_bytes()
+    record = next(
+        record
+        for record in layer_channel_records(base)
+        if record["payload_len"] > 0
+    )
+    write(
+        "psb_bad_channel_length.psb",
+        patch(base, [(record["length_offset"], struct.pack(">Q", 1 << 40))]),
+    )
+
+
+# --- AnimeEffects-importable differential corpus --------------------------
+#
+# AnimeEffects imports PSD v1 RGB 8-bit documents only, with raw or RLE
+# channels. The corpus below covers the layer shapes it accepts: layered,
+# flattened, and masked. tools/generate_fixtures.py records psd-tools' decoded
+# channel bytes and structure in ae_corpus.txt; tests/test_ae_parity.cpp
+# compares psd-core against it.
+
+def ae_flattened(name: str, compression: Compression) -> None:
+    width, height = 6, 5
+    planes = [
+        plane_bytes_for(source_plane(width, height, 8, 70 + index), width, height, 8)
+        for index in range(3)
+    ]
+    build_psd(
+        name,
+        width,
+        height,
+        8,
+        ColorMode.RGB,
+        3,
+        b"",
+        [],
+        planes,
+        compression,
+    )
+
+
+def ae_masked(name: str) -> None:
+    """RGB8 with a user mask and a separate real mask channel."""
+    width, height, depth = 7, 5, 8
+    color = np.stack(
+        [source_plane(width, height, 8, 80 + index) for index in range(3)], axis=2
+    )
+    mask = source_plane(4, 3, 8, 90)
+    real = source_plane(3, 2, 8, 91)
+    mask_rect = (1, 2, 4, 6)
+    real_rect = (0, 0, 2, 3)
+    channels = []
+    for index in range(3):
+        channels.append(
+            (
+                index,
+                channel_payload(
+                    plane_bytes_for(color[:, :, index], width, height, depth),
+                    width,
+                    height,
+                    depth,
+                    Compression.RLE,
+                    1,
+                ),
+            )
+        )
+    channels.append(
+        (
+            -2,
+            channel_payload(
+                plane_bytes_for(mask, 4, 3, depth), 4, 3, depth, Compression.RLE, 1
+            ),
+        )
+    )
+    channels.append(
+        (
+            -3,
+            channel_payload(
+                plane_bytes_for(real, 3, 2, depth), 3, 2, depth, Compression.RLE, 1
+            ),
+        )
+    )
+    record = layer_record_bytes(
+        (0, 0, height, width),
+        channels,
+        "Masked",
+        opacity=180,
+        blend=b"mul ",
+        clipping=1,
+        flags=0,
+        mask={
+            "top": mask_rect[0],
+            "left": mask_rect[1],
+            "bottom": mask_rect[2],
+            "right": mask_rect[3],
+            "default": 0,
+            "flags": 0x01 | 0x02 | 0x04,
+            "real": True,
+            "real_flags": 0x04,
+            "real_default": 255,
+            "real_top": real_rect[0],
+            "real_left": real_rect[1],
+            "real_bottom": real_rect[2],
+            "real_right": real_rect[3],
+        },
+        tags=[
+            (b"lyid", be32(700)),
+            (b"luni", luni("Masked")),
+        ],
+    )
+    nosamples = layer_record_bytes(
+        (0, 0, 0, 0),
+        [],
+        "Empty",
+        opacity=255,
+        tags=[(b"lyid", be32(701))],
+    )
+    build_psd(
+        name,
+        width,
+        height,
+        depth,
+        ColorMode.RGB,
+        3,
+        b"",
+        [
+            (record, [payload for _, payload in channels]),
+            (nosamples, []),
+        ],
+        [
+            plane_bytes_for(source_plane(width, height, 8, 92 + index), width, height, 8)
+            for index in range(3)
+        ],
+        Compression.RLE,
+    )
+
+
+def escape_field(text: str) -> str:
+    return (
+        text.replace("%", "%25")
+        .replace("\t", "%09")
+        .replace("\n", "%0A")
+        .replace("\r", "%0D")
+    )
+
+
+def mask_semantics(flags) -> str:
+    bits = [
+        flags.pos_relative_to_layer,
+        flags.mask_disabled,
+        flags.invert_mask,
+        flags.user_mask_from_render,
+        flags.parameters_applied,
+    ]
+    return "".join("1" if bit else "0" for bit in bits)
+
+
+def ae_record(name: str) -> None:
+    path = OUT / name
+    psd = PSDImage.open(path)
+    header = psd._record.header
+    AE_CORPUS.append(
+        {
+            "kind": "file",
+            "file": name,
+            "version": header.version,
+            "width": header.width,
+            "height": header.height,
+            "depth": header.depth,
+            "mode": int(header.color_mode),
+            "channels": header.channels,
+            "compression": int(psd._record.image_data.compression),
+            "layers": 0,  # filled after the tree walk below
+
+        }
+    )
+
+    flat = []
+
+    def walk(container, parent, depth):
+        for layer in container:
+            index = len(flat)
+            flat.append((layer, parent, depth, index))
+            if layer.is_group():
+                walk(layer, index, depth + 1)
+
+    walk(psd, -1, 0)
+    AE_CORPUS[-1]["layers"] = len(flat)
+    for layer, parent, depth, index in flat:
+        record = layer._record
+        mask_api = layer.mask
+        mask = mask_api._data if mask_api is not None else None
+        flags = record.flags
+        flags_byte = (
+            (1 if flags.transparency_protected else 0)
+            | (0 if flags.visible else 2)
+            | (4 if flags.obsolete else 0)
+            | (8 if flags.photoshop_v5_later else 0)
+            | (16 if flags.pixel_data_irrelevant else 0)
+            | (32 if flags.undocumented_1 else 0)
+            | (64 if flags.undocumented_2 else 0)
+            | (128 if flags.undocumented_3 else 0)
+        )
+        entry = {
+            "kind": "layer",
+            "file": name,
+            "index": index,
+            "parent": parent,
+            "depth": depth,
+            "name": layer.name,
+            "id": getattr(layer, "layer_id", None),
+            "rect": (record.top, record.left, record.bottom, record.right),
+            "opacity": record.opacity,
+            "fill": layer.fill_opacity,
+            "blend": bytes(layer.blend_mode).decode("latin-1"),
+            "clipping": int(record.clipping),
+            "flags": flags_byte,
+            "group": layer.is_group(),
+            "visible": int(layer.visible),
+        }
+        if mask is not None:
+            entry["mask"] = {
+                "rect": (mask.top, mask.left, mask.bottom, mask.right),
+                "default": mask.background_color,
+                "flags": mask_semantics(mask.flags),
+                "real": mask.real_top is not None,
+                "real_rect": tuple(
+                    -1 if value is None else value
+                    for value in (
+                        mask.real_top,
+                        mask.real_left,
+                        mask.real_bottom,
+                        mask.real_right,
+                    )
+                ),
+                "real_default": mask.real_background_color,
+                "real_flags": mask_semantics(mask.real_flags)
+                if mask.real_flags is not None
+                else "",
+            }
+        AE_CORPUS.append(entry)
+
+        for info, data in zip(record.channel_info, layer._channels):
+            channel_id = int(info.id)
+            if channel_id == -2 and mask is not None:
+                channel_width = mask.right - mask.left
+                channel_height = mask.bottom - mask.top
+            elif channel_id == -3 and mask is not None and mask.real_top is not None:
+                channel_width = mask.real_right - mask.real_left
+                channel_height = mask.real_bottom - mask.real_top
+            else:
+                channel_width = record.right - record.left
+                channel_height = record.bottom - record.top
+            if len(data.data) == 0:
+                continue
+            decoded = data.get_data(channel_width, channel_height, psd.depth, 1)
+            AE_CORPUS.append(
+                {
+                    "kind": "channel",
+                    "file": name,
+                    "layer": index,
+                    "id": channel_id,
+                    "width": channel_width,
+                    "height": channel_height,
+                    "fnv1a64": fnv1a64(decoded),
+                }
+            )
+
+    planes = psd._record.image_data.get_data(header)
+    for index, plane in enumerate(planes):
+        AE_CORPUS.append(
+            {
+                "kind": "composite",
+                "file": name,
+                "index": index,
+                "width": header.width,
+                "height": header.height,
+                "fnv1a64": fnv1a64(plane),
+            }
+        )
+
+
+def make_ae_corpus() -> None:
+    ae_flattened("ae_flattened_rgb8_raw.psd", Compression.RAW)
+    ae_flattened("ae_flattened_rgb8_rle.psd", Compression.RLE)
+    ae_masked("ae_masked_rgb8_rle.psd")
+    for name in (
+        "rgb8_raw.psd",
+        "rgb8_rle.psd",
+        "resources.psd",
+        "ae_flattened_rgb8_raw.psd",
+        "ae_flattened_rgb8_rle.psd",
+        "ae_masked_rgb8_rle.psd",
+    ):
+        ae_record(name)
+
+
+def write_ae_corpus() -> None:
+    lines = [
+        "# psd-core AnimeEffects-importable corpus ground truth.",
+        "# Generated by tools/generate_fixtures.py from psd-tools' decode of",
+        "# each file (PSD v1, RGB, 8-bit, raw/RLE, layered/flattened/masked).",
+        "# Fields are tab separated; %XX escapes a tab, newline, or percent.",
+        "# file\tversion\twidth\theight\tdepth\tmode\tchannels\tcompression\tlayers",
+    ]
+    for entry in AE_CORPUS:
+        if entry["kind"] == "file":
+            lines.append(
+                "\t".join(
+                    [
+                        "file",
+                        escape_field(entry["file"]),
+                        str(entry["version"]),
+                        str(entry["width"]),
+                        str(entry["height"]),
+                        str(entry["depth"]),
+                        str(entry["mode"]),
+                        str(entry["channels"]),
+                        str(entry["compression"]),
+                        str(entry["layers"]),
+                    ]
+                )
+            )
+        elif entry["kind"] == "layer":
+            fields = [
+                "layer",
+                escape_field(entry["file"]),
+                str(entry["index"]),
+                str(entry["parent"]),
+                str(entry["depth"]),
+                escape_field(entry["name"]),
+                str(-1 if entry["id"] is None else entry["id"]),
+                *[str(value) for value in entry["rect"]],
+                str(entry["opacity"]),
+                str(entry["fill"]),
+                escape_field(entry["blend"]),
+                str(entry["clipping"]),
+                str(entry["flags"]),
+                "1" if entry["group"] else "0",
+                str(entry["visible"]),
+            ]
+            mask = entry.get("mask")
+            if mask is None:
+                fields.append("0")
+            else:
+                fields.append("1")
+                fields.extend(str(value) for value in mask["rect"])
+                fields.append(str(mask["default"]))
+                fields.append(mask["flags"])
+                fields.append("1" if mask["real"] else "0")
+                fields.extend(str(value) for value in mask["real_rect"])
+                fields.append(
+                    str(-1 if mask["real_default"] is None else mask["real_default"])
+                )
+                fields.append(mask["real_flags"])
+            lines.append("\t".join(fields))
+        elif entry["kind"] == "channel":
+            lines.append(
+                "\t".join(
+                    [
+                        "channel",
+                        escape_field(entry["file"]),
+                        str(entry["layer"]),
+                        str(entry["id"]),
+                        str(entry["width"]),
+                        str(entry["height"]),
+                        "%016x" % entry["fnv1a64"],
+                    ]
+                )
+            )
+        else:
+            lines.append(
+                "\t".join(
+                    [
+                        "composite",
+                        escape_field(entry["file"]),
+                        str(entry["index"]),
+                        str(entry["width"]),
+                        str(entry["height"]),
+                        "%016x" % entry["fnv1a64"],
+                    ]
+                )
+            )
+    (OUT / "ae_corpus.txt").write_text("\n".join(lines) + "\n")
+
+
 # --- ZIP and ZIP-with-prediction channel fixtures -------------------------
 #
 # The reader decodes compression 2 (zlib) and 3 (zlib plus the per-row delta
@@ -481,13 +1469,14 @@ def layer_channel_records(data: bytes) -> list[dict]:
         channels = []
         for _ in range(channel_count):
             channel_id = struct.unpack_from(">h", data, position)[0]
+            length_offset = position + 2
             if version == 2:
                 length = struct.unpack_from(">Q", data, position + 2)[0]
                 position += 10
             else:
                 length = struct.unpack_from(">I", data, position + 2)[0]
                 position += 6
-            channels.append((channel_id, length))
+            channels.append((channel_id, length, length_offset))
         position += 12  # blend signature/key, opacity, clipping, flags, filler
         extra_length = struct.unpack_from(">I", data, position)[0]
         position += 4 + extra_length
@@ -495,13 +1484,14 @@ def layer_channel_records(data: bytes) -> list[dict]:
     assert position <= info_end, "layer records overrun their section"
     records = []
     for channels in specs:
-        for channel_id, length in channels:
+        for channel_id, length, length_offset in channels:
             assert length >= 2, "channel data is shorter than its compression field"
             compression = struct.unpack_from(">H", data, position)[0]
             records.append(
                 {
                     "id": channel_id,
                     "compression": compression,
+                    "length_offset": length_offset,
                     "payload": position + 2,
                     "payload_len": length - 2,
                 }
@@ -852,7 +1842,13 @@ def make_malformed() -> None:
     write("bad_version.psd", patch(base, [(4, b"\x00\x03")]))
     write("zero_size.psd", patch(base, [(14, b"\x00\x00\x00\x00"), (18, b"\x00\x00\x00\x00")]))
     write("bad_depth.psd", patch(base, [(22, b"\x00\x07")]))
-    write("cmyk.psd", patch(base, [(12, b"\x00\x04"), (24, b"\x00\x04")]))
+    # An RGB-shaped file whose header claims CMYK with four planes: the mode
+    # is accepted, the composite runs out of data at the fourth plane, and the
+    # read must fail as truncated rather than mixing plane data.
+    write(
+        "cmyk8_missing_plane.psd",
+        patch(base, [(12, be16(4)), (24, be16(4))]),
+    )
     write("bad_resource_length.psd", patch(base, [(30, b"\x7f\xff\xff\xff")]))
 
     tiny = (OUT / "gray8_1x1.psd").read_bytes()
@@ -914,7 +1910,12 @@ def main() -> None:
     make_zip_malformed()
     make_1x1()
     make_malformed()
+    make_color_mode_fixtures()
+    make_mode_malformed()
+    make_ae_corpus()
     write_zip_sources()
+    write_mode_sources()
+    write_ae_corpus()
     make_manifest()
     for path in sorted(OUT.glob("*")):
         print(f"{path.name:28s} {path.stat().st_size:8d}")

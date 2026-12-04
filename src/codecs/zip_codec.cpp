@@ -7,6 +7,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -225,6 +226,12 @@ std::vector<std::byte> decodeZipChannel(std::span<const std::byte> payload,
                                         std::uint16_t depth, bool prediction,
                                         std::uint64_t offset,
                                         bool* trailingInput) {
+    if (depth == 1U) {
+        throw ParseError(
+            ErrorCode::UnsupportedFeature,
+            "ZIP compression has no defined bit packing for a 1-bit channel",
+            offset);
+    }
     const std::uint64_t expected =
         decodedChannelBytes(width, height, depth, offset);
     if (expected == 0U) {
@@ -265,6 +272,12 @@ std::vector<std::byte> decodeZipComposite(
     }
     if (channelCount == 0U) {
         return {};
+    }
+    if (depth == 1U) {
+        throw ParseError(
+            ErrorCode::UnsupportedFeature,
+            "ZIP compression has no defined bit packing for a 1-bit composite",
+            offset);
     }
     const std::uint64_t planeBytes =
         decodedChannelBytes(width, height, depth, offset);
@@ -327,6 +340,151 @@ std::vector<std::byte> decodeZipComposite(
                              depth, offset);
     }
     return output;
+}
+
+std::vector<std::byte> encodeZlibStream(std::span<const std::byte> payload,
+                                       std::uint64_t offset,
+                                       std::string_view what) {
+    const std::string scope(what);
+    z_stream stream{};
+    if (deflateInit(&stream, Z_DEFAULT_COMPRESSION) != Z_OK) {
+        throw ParseError(ErrorCode::Malformed,
+                         "zlib could not initialize to deflate " + scope,
+                         offset);
+    }
+    struct Guard {
+        z_stream* state;
+        ~Guard() { deflateEnd(state); }
+    } guard{&stream};
+
+    std::vector<std::byte> output;
+    std::array<std::byte, 64U * 1024U> chunk{};
+    std::size_t inputPosition = 0;
+    for (;;) {
+        if (stream.avail_in == 0U && inputPosition < payload.size()) {
+            const std::size_t window = std::min<std::size_t>(
+                payload.size() - inputPosition, kZlibWindow);
+            stream.next_in = reinterpret_cast<Bytef*>(
+                const_cast<std::byte*>(payload.data() + inputPosition));
+            stream.avail_in = static_cast<uInt>(window);
+            inputPosition += window;
+        }
+        stream.next_out = reinterpret_cast<Bytef*>(chunk.data());
+        stream.avail_out = static_cast<uInt>(chunk.size());
+        const int flush = inputPosition == payload.size() ? Z_FINISH
+                                                          : Z_NO_FLUSH;
+        const int status = deflate(&stream, flush);
+        const std::size_t produced = chunk.size() - stream.avail_out;
+        output.insert(output.end(), chunk.begin(),
+                      chunk.begin() + static_cast<std::ptrdiff_t>(produced));
+        if (status == Z_STREAM_END) {
+            break;
+        }
+        if (status != Z_OK) {
+            throw ParseError(ErrorCode::Malformed,
+                             "cannot deflate " + scope + ": " +
+                                 zlibFailureText(stream, status),
+                             offset);
+        }
+        if (flush == Z_FINISH && produced == 0U) {
+            throw ParseError(ErrorCode::Malformed,
+                             "zlib cannot finish deflating " + scope,
+                             offset);
+        }
+    }
+    return output;
+}
+
+void applyZipPrediction(std::span<std::byte> data, std::uint32_t width,
+                        std::uint64_t rows, std::uint16_t depth,
+                        std::uint64_t offset) {
+    const std::uint64_t bytesPerSample =
+        depth == 8U ? 1U : (depth == 16U ? 2U : (depth == 32U ? 4U : 0U));
+    if (bytesPerSample == 0U) {
+        throw ParseError(ErrorCode::UnsupportedFeature,
+                         "ZIP prediction is not defined for " +
+                             std::to_string(depth) + "-bit channels",
+                         offset);
+    }
+    const std::uint64_t rowBytes =
+        checkedMul(width, bytesPerSample, offset, "ZIP prediction row size");
+    const std::uint64_t expected =
+        checkedMul(rowBytes, rows, offset, "ZIP prediction channel size");
+    if (expected != data.size()) {
+        throw ParseError(ErrorCode::Malformed,
+                         "ZIP prediction buffer holds " +
+                             std::to_string(data.size()) + " bytes, expected " +
+                             std::to_string(expected),
+                         offset);
+    }
+    if (rowBytes == 0U || rows == 0U) {
+        return;
+    }
+    auto* bytes = reinterpret_cast<std::uint8_t*>(data.data());
+    const auto rowLength = static_cast<std::size_t>(rowBytes);
+    const auto samplesPerRow = static_cast<std::size_t>(width);
+    std::vector<std::uint8_t> planes(depth == 32U ? rowLength : 0U);
+    for (std::uint64_t row = 0; row < rows; ++row) {
+        std::uint8_t* line = bytes + static_cast<std::size_t>(row) * rowLength;
+        if (depth == 8U) {
+            for (std::size_t i = rowLength; i-- > 1U;) {
+                line[i] = static_cast<std::uint8_t>(line[i] - line[i - 1U]);
+            }
+        } else if (depth == 16U) {
+            for (std::size_t x = samplesPerRow; x-- > 1U;) {
+                const auto previous = static_cast<std::uint16_t>(
+                    (line[(x - 1U) * 2U] << 8U) | line[(x - 1U) * 2U + 1U]);
+                const auto value = static_cast<std::uint16_t>(
+                    (line[x * 2U] << 8U) | line[x * 2U + 1U]);
+                const auto delta = static_cast<std::uint16_t>(value - previous);
+                line[x * 2U] = static_cast<std::uint8_t>(delta >> 8U);
+                line[x * 2U + 1U] =
+                    static_cast<std::uint8_t>(delta & 0xFFU);
+            }
+        } else {
+            // De-interleave the row into four byte planes, delta the whole
+            // row of planes, and store that; reverseZipPrediction undoes it.
+            for (std::size_t x = 0; x < samplesPerRow; ++x) {
+                for (std::size_t plane = 0; plane < 4U; ++plane) {
+                    planes[plane * samplesPerRow + x] =
+                        line[x * 4U + plane];
+                }
+            }
+            for (std::size_t i = rowLength; i-- > 1U;) {
+                planes[i] = static_cast<std::uint8_t>(planes[i] -
+                                                      planes[i - 1U]);
+            }
+            std::memcpy(line, planes.data(), rowLength);
+        }
+    }
+}
+
+std::vector<std::byte> encodeZipChannel(std::span<const std::byte> samples,
+                                        std::uint32_t width,
+                                        std::uint32_t height,
+                                        std::uint16_t depth, bool prediction,
+                                        std::uint64_t offset) {
+    if (depth == 1U) {
+        throw ParseError(
+            ErrorCode::UnsupportedFeature,
+            "ZIP compression has no defined bit packing for a 1-bit channel",
+            offset);
+    }
+    const std::uint64_t expected =
+        decodedChannelBytes(width, height, depth, offset);
+    if (static_cast<std::uint64_t>(samples.size()) != expected) {
+        throw ParseError(ErrorCode::Malformed,
+                         "channel sample data holds " +
+                             std::to_string(samples.size()) + " bytes, expected " +
+                             std::to_string(expected),
+                         offset);
+    }
+    std::vector<std::byte> stored(samples.begin(), samples.end());
+    if (prediction) {
+        applyZipPrediction(std::span<std::byte>(stored), width, height,
+                           depth, offset);
+    }
+    return encodeZlibStream(stored, offset, "channel ZIP data");
 }
 
 } // namespace psd::detail

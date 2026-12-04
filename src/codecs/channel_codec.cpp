@@ -9,13 +9,21 @@ namespace {
 
 [[nodiscard]] std::size_t rowBytesFor(std::uint32_t width, std::uint16_t depth,
                                       std::uint64_t offset) {
-    if (depth != 8U && depth != 16U && depth != 32U) {
-        throw ParseError(ErrorCode::UnsupportedFeature,
-                         "unsupported channel depth " + std::to_string(depth),
-                         offset);
+    switch (depth) {
+        case 1U:
+            return (static_cast<std::size_t>(width) + 7U) / 8U;
+        case 8U:
+            return static_cast<std::size_t>(width);
+        case 16U:
+            return static_cast<std::size_t>(width) * 2U;
+        case 32U:
+            return static_cast<std::size_t>(width) * 4U;
+        default:
+            throw ParseError(ErrorCode::UnsupportedFeature,
+                             "unsupported channel depth " +
+                                 std::to_string(depth),
+                             offset);
     }
-    return static_cast<std::size_t>(width) *
-           static_cast<std::size_t>(depth / 8U);
 }
 
 void decodePackBitsRow(std::span<const std::byte> row, std::size_t rowBytes,
@@ -72,19 +80,95 @@ void decodePackBitsRow(std::span<const std::byte> row, std::size_t rowBytes,
 
 } // namespace
 
+std::uint64_t decodedBytesPerSample(std::uint16_t depth,
+                                    std::uint64_t offset) {
+    switch (depth) {
+        case 1U:
+        case 8U:
+            return 1U;
+        case 16U:
+            return 2U;
+        case 32U:
+            return 4U;
+        default:
+            throw ParseError(ErrorCode::UnsupportedFeature,
+                             "unsupported channel depth " +
+                                 std::to_string(depth),
+                             offset);
+    }
+}
+
+std::uint64_t storedChannelRowBytes(std::uint32_t width, std::uint16_t depth,
+                                    std::uint64_t offset) {
+    if (depth == 1U) {
+        return (static_cast<std::uint64_t>(width) + 7U) / 8U;
+    }
+    return checkedMul(static_cast<std::uint64_t>(width),
+                      decodedBytesPerSample(depth, offset), offset,
+                      "channel row size");
+}
+
+std::uint64_t storedChannelBytes(std::uint32_t width, std::uint32_t height,
+                                 std::uint16_t depth, std::uint64_t offset) {
+    return checkedMul(storedChannelRowBytes(width, depth, offset),
+                      static_cast<std::uint64_t>(height), offset,
+                      "stored channel size");
+}
+
 std::uint64_t decodedChannelBytes(std::uint32_t width, std::uint32_t height,
                                   std::uint16_t depth, std::uint64_t offset) {
-    const std::uint64_t bytesPerSample = depth == 32U   ? 4U
-                                         : depth == 16U ? 2U
-                                         : depth == 8U  ? 1U
-                                                        : 0U;
-    if (bytesPerSample == 0U) {
-        throw ParseError(ErrorCode::UnsupportedFeature,
-                         "unsupported channel depth " + std::to_string(depth),
-                         offset);
-    }
+    const std::uint64_t bytesPerSample =
+        decodedBytesPerSample(depth, offset);
     return checkedMul(checkedMul(width, height, offset, "channel pixel count"),
                       bytesPerSample, offset, "channel byte size");
+}
+
+bool channelCompressionSupported(std::uint16_t depth,
+                                 std::uint16_t compression) {
+    if (compression > 3U) {
+        return false;
+    }
+    if (depth == 1U) {
+        // A 1-bit payload is bit-packed; the ZIP codes in the specification
+        // are defined for whole-byte samples only.
+        return compression == 0U || compression == 1U;
+    }
+    return true;
+}
+
+std::vector<std::byte> unpackBits1(std::span<const std::byte> packed,
+                                   std::uint32_t width, std::uint32_t height,
+                                   std::uint64_t offset) {
+    const std::uint64_t rowBytes = storedChannelRowBytes(width, 1U, offset);
+    const std::uint64_t expected = checkedMul(
+        rowBytes, static_cast<std::uint64_t>(height), offset,
+        "1-bit channel size");
+    if (packed.size() < expected) {
+        throw ParseError(
+            ErrorCode::Truncated,
+            "1-bit channel is shorter than its declared dimensions (" +
+                std::to_string(packed.size()) + " bytes, expected " +
+                std::to_string(expected) + ")",
+            offset);
+    }
+    std::vector<std::byte> result(
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+    for (std::uint32_t y = 0; y < height; ++y) {
+        const std::byte* row =
+            packed.data() + static_cast<std::size_t>(y) *
+                                static_cast<std::size_t>(rowBytes);
+        std::byte* out =
+            result.data() + static_cast<std::size_t>(y) *
+                                static_cast<std::size_t>(width);
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const std::uint8_t value = byteToU8(
+                row[static_cast<std::size_t>(x) / 8U]);
+            const auto bit =
+                static_cast<std::uint8_t>(7U - (x % 8U));
+            out[x] = static_cast<std::byte>((value >> bit) & 1U);
+        }
+    }
+    return result;
 }
 
 std::vector<std::byte> decodeRawChannel(std::span<const std::byte> payload,
@@ -93,22 +177,27 @@ std::vector<std::byte> decodeRawChannel(std::span<const std::byte> payload,
                                         std::uint16_t depth,
                                         std::uint64_t offset,
                                         bool* trailingInput) {
-    const std::uint64_t expected =
-        decodedChannelBytes(width, height, depth, offset);
-    if (payload.size() < expected) {
+    const std::uint64_t stored =
+        storedChannelBytes(width, height, depth, offset);
+    if (payload.size() < stored) {
         throw ParseError(
             ErrorCode::Truncated,
             "raw channel is shorter than its declared dimensions (" +
                 std::to_string(payload.size()) + " bytes, expected " +
-                std::to_string(expected) + ")",
+                std::to_string(stored) + ")",
             offset);
     }
     if (trailingInput != nullptr) {
-        *trailingInput = payload.size() > expected;
+        *trailingInput = payload.size() > stored;
+    }
+    if (depth == 1U) {
+        return unpackBits1(
+            payload.first(static_cast<std::size_t>(stored)), width, height,
+            offset);
     }
     std::vector<std::byte> result(payload.begin(),
                                   payload.begin() +
-                                      static_cast<std::ptrdiff_t>(expected));
+                                      static_cast<std::ptrdiff_t>(stored));
     return result;
 }
 
@@ -179,6 +268,9 @@ decodeRleChannel(std::span<const std::byte> payload, std::uint32_t width,
         decodeRleRows(cursor, counts, width, depth, offset, &rowTrailing);
     if (trailingInput != nullptr) {
         *trailingInput = rowTrailing;
+    }
+    if (depth == 1U) {
+        return unpackBits1(result, width, height, offset);
     }
     return result;
 }

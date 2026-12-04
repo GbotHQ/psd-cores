@@ -656,6 +656,37 @@ struct Dimensions {
     std::uint32_t height = 0;
 };
 
+void validateModeDepth(const Header& header) {
+    if (!isKnownColorMode(header.colorMode)) {
+        throw ParseError(ErrorCode::UnsupportedFeature,
+                         "unknown color mode " +
+                             std::to_string(header.colorMode) +
+                             " (the PSD specification defines 0 = bitmap, "
+                             "1 = grayscale, 2 = indexed, 3 = RGB, 4 = CMYK, "
+                             "7 = multichannel, 8 = duotone, 9 = Lab)",
+                         24);
+    }
+    if (!colorModeAllowsDepth(header.mode(), header.depth)) {
+        const std::string modeName = colorModeName(header.mode());
+        std::string detail;
+        if (header.mode() == ColorMode::Bitmap) {
+            detail =
+                "bitmap documents store one bit per sample, so the header "
+                "must declare depth 1";
+        } else if (header.mode() == ColorMode::Indexed) {
+            detail =
+                "indexed documents store one-byte palette indices, so the "
+                "header must declare depth 8";
+        } else {
+            detail = "the mode reads 8-, 16-, and 32-bit samples";
+        }
+        throw ParseError(ErrorCode::InvalidHeader,
+                         "color mode '" + modeName + "' cannot use depth " +
+                             std::to_string(header.depth) + ": " + detail,
+                         22);
+    }
+}
+
 [[nodiscard]] Dimensions channelDimensions(const RawRecord& record,
                                            std::int16_t channelId) {
     if (channelId == -2) {
@@ -710,8 +741,8 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
             channel.depth = header.depth;
             channel.dataLength = blob.length;
             if (options.decodeChannels) {
-                if (blob.compression == 0U || blob.compression == 1U ||
-                    blob.compression == 2U || blob.compression == 3U) {
+                if (detail::channelCompressionSupported(header.depth,
+                                                        blob.compression)) {
                     const Dimensions dimensions =
                         channelDimensions(record, blob.id);
                     const std::uint64_t expected = detail::decodedChannelBytes(
@@ -752,9 +783,11 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                             std::to_string(blob.id) + " uses " +
                             compressionName(
                                 static_cast<Compression>(blob.compression)) +
-                            " compression, which this release does not decode "
-                            "(raw, RLE, ZIP, and ZIP with prediction are "
-                            "supported)",
+                            " compression, which is not defined for " +
+                            std::to_string(header.depth) +
+                            "-bit samples (raw, RLE, ZIP, and ZIP with "
+                            "prediction are supported for 8/16/32-bit data; "
+                            "raw and RLE for 1-bit data)",
                         blob.offset, path);
                 }
             }
@@ -814,6 +847,11 @@ void mergeGroupRecord(Layer& group, RawRecord& record) {
     if (record.layerId >= 0) {
         group.psdId = record.layerId;
     }
+    // The group's Layer is the closing record (serializedIndex points at it),
+    // so its rectangle is the closing record's. The opening bounding record's
+    // rectangle stays in groupSection; keeping both makes the two records
+    // round-trip exactly instead of dropping the closing rectangle.
+    group.rect = record.rect;
     group.kind = LayerKind::Group;
     group.blendMode = record.blendMode;
     group.opacity = record.opacity;
@@ -1035,23 +1073,6 @@ void parseResources(Cursor& cursor, Document& document) {
     }
 }
 
-[[nodiscard]] std::vector<std::int16_t>
-compositeChannelIds(const Header& header) {
-    const std::uint16_t base = header.colorChannels();
-    std::vector<std::int16_t> ids;
-    ids.reserve(header.channels);
-    for (std::uint16_t i = 0; i < header.channels; ++i) {
-        if (i < base) {
-            ids.push_back(static_cast<std::int16_t>(i));
-        } else if (i == base) {
-            ids.push_back(-1);
-        } else {
-            ids.push_back(static_cast<std::int16_t>(i));
-        }
-    }
-    return ids;
-}
-
 [[nodiscard]] std::shared_ptr<ImageData>
 parseComposite(Cursor& cursor, const Header& header,
                const ReadOptions& options, Budget& budget,
@@ -1077,7 +1098,7 @@ parseComposite(Cursor& cursor, const Header& header,
     const std::uint16_t compression = cursor.u16("image data compression");
     auto image = std::make_shared<ImageData>();
     image->compression = compression;
-    const auto ids = compositeChannelIds(header);
+    const auto ids = psd::compositeChannelIds(header);
     image->channels.reserve(ids.size());
     for (const std::int16_t id : ids) {
         Channel channel;
@@ -1089,28 +1110,48 @@ parseComposite(Cursor& cursor, const Header& header,
 
     const std::uint64_t planeBytes = detail::decodedChannelBytes(
         header.width, header.height, header.depth, startOffset);
+    const std::uint64_t storedPlaneBytes = detail::storedChannelBytes(
+        header.width, header.height, header.depth, startOffset);
 
-    if (compression == 0U) {
+    if (!detail::channelCompressionSupported(header.depth, compression)) {
+        for (const auto& channel : image->channels) {
+            diagnostics.add(
+                Severity::Warning, DiagnosticCode::UnsupportedCompression,
+                std::string("merged composite channel ") +
+                    std::to_string(channel.id) + " uses " +
+                    compressionName(static_cast<Compression>(compression)) +
+                    " compression, which is not defined for " +
+                    std::to_string(header.depth) +
+                    "-bit samples (raw, RLE, ZIP, and ZIP with prediction are "
+                    "supported for 8/16/32-bit data; raw and RLE for 1-bit "
+                    "data)",
+                startOffset);
+        }
+        cursor.skip(cursor.remaining(), "undecoded composite data");
+    } else if (compression == 0U) {
         for (std::size_t i = 0; i < image->channels.size(); ++i) {
             Channel& channel = image->channels[i];
             const std::string scope = "composite channel " +
                                       std::to_string(channel.id);
             budget.charge(planeBytes, cursor.offset(), scope);
-            if (cursor.remaining() < planeBytes) {
+            if (cursor.remaining() < storedPlaneBytes) {
                 throw ParseError(
                     ErrorCode::Truncated,
                     "merged image data ends inside channel " +
                         std::to_string(channel.id) + " (" +
                         std::to_string(cursor.remaining()) + " bytes available, " +
-                        std::to_string(planeBytes) + " needed)",
+                        std::to_string(storedPlaneBytes) + " needed)",
                     cursor.offset());
             }
             const auto payload =
-                cursor.bytes(static_cast<std::size_t>(planeBytes),
+                cursor.bytes(static_cast<std::size_t>(storedPlaneBytes),
                              "merged raw channel");
             channel.data = makeChannelData(
                 header.width, header.height, header.depth,
-                std::vector<std::byte>(payload.begin(), payload.end()));
+                detail::decodeRawChannel(payload, header.width, header.height,
+                                         header.depth, cursor.offset() -
+                                             storedPlaneBytes,
+                                         nullptr));
         }
     } else if (compression == 1U) {
         const std::uint64_t rows =
@@ -1140,6 +1181,10 @@ parseComposite(Cursor& cursor, const Header& header,
             auto bytes = detail::decodeRleRows(
                 cursor, counts, header.width, header.depth, cursor.offset(),
                 nullptr);
+            if (header.depth == 1U) {
+                bytes = detail::unpackBits1(bytes, header.width, header.height,
+                                            cursor.offset());
+            }
             channel.data = makeChannelData(
                 header.width, header.height, header.depth, std::move(bytes));
         }
@@ -1173,18 +1218,6 @@ parseComposite(Cursor& cursor, const Header& header,
             image->channels[i].data = makeChannelData(
                 header.width, header.height, header.depth, std::move(plane));
         }
-    } else {
-        for (const auto& channel : image->channels) {
-            diagnostics.add(
-                Severity::Warning, DiagnosticCode::UnsupportedCompression,
-                std::string("merged composite channel ") +
-                    std::to_string(channel.id) + " uses " +
-                    compressionName(static_cast<Compression>(compression)) +
-                    " compression, which this release does not decode (raw, "
-                    "RLE, ZIP, and ZIP with prediction are supported)",
-                startOffset);
-        }
-        cursor.skip(cursor.remaining(), "undecoded composite data");
     }
 
     if (!cursor.empty()) {
@@ -1299,6 +1332,52 @@ void parseLayerAndMask(Cursor& cursor, Document& document,
     document.layers = buildLayerTree(*active, document.diagnostics);
 }
 
+void reportColorModeData(Document& document, std::uint64_t offset) {
+    const std::size_t size = document.colorModeData.size();
+    const ColorMode mode = document.header.mode();
+    if (mode == ColorMode::Indexed) {
+        if (size < 768U) {
+            document.diagnostics.add(
+                Severity::Warning, DiagnosticCode::InvalidValue,
+                "indexed color mode data is " + std::to_string(size) +
+                    " bytes; the color table needs 768 (256 red, 256 green, "
+                    "256 blue bytes) and the rest of the document is still "
+                    "exposed as palette indices",
+                offset);
+        } else if (size > 768U) {
+            document.diagnostics.add(
+                Severity::Info, DiagnosticCode::InvalidValue,
+                "indexed color mode data is " + std::to_string(size) +
+                    " bytes; the " + std::to_string(size - 768U) +
+                    " bytes after the 768-byte color table are preserved "
+                    "verbatim",
+                offset);
+        }
+        return;
+    }
+    if (mode == ColorMode::Duotone) {
+        // The specification leaves the duotone ink/tone section undocumented.
+        // It is kept byte-for-byte and never guessed at; the single grayscale
+        // channel is decoded normally.
+        document.diagnostics.add(
+            Severity::Info, DiagnosticCode::UnsupportedColorMode,
+            "duotone ink and tone-curve data (" + std::to_string(size) +
+                " bytes) is preserved as raw color mode data and is not "
+                "interpreted; the stored channel is the duotone's grayscale "
+                "density",
+            offset);
+        return;
+    }
+    if (size != 0U) {
+        document.diagnostics.add(
+            Severity::Info, DiagnosticCode::UnsupportedColorMode,
+            "color mode data of " + std::to_string(size) +
+                " bytes is preserved verbatim and is not interpreted for " +
+                std::string(colorModeName(mode)) + " mode",
+            offset);
+    }
+}
+
 [[nodiscard]] Document readDocument(std::span<const std::byte> bytes,
                                     const ReadOptions& options) {
     Document document;
@@ -1352,29 +1431,24 @@ void parseLayerAndMask(Cursor& cursor, Document& document,
                              " (PSD/PSB allows 1..300000)",
                          14);
     }
-    if (header.depth != 8U && header.depth != 16U && header.depth != 32U) {
+    if (header.depth != 1U && header.depth != 8U && header.depth != 16U &&
+        header.depth != 32U) {
         throw ParseError(ErrorCode::UnsupportedFeature,
                          "unsupported bit depth " +
                              std::to_string(header.depth) +
-                             " (this release reads 8, 16, and 32-bit channels)",
+                             " (this release reads 1, 8, 16, and 32-bit "
+                             "channels)",
                          22);
     }
-    if (header.colorMode !=
-            static_cast<std::uint16_t>(ColorMode::RGB) &&
-        header.colorMode !=
-            static_cast<std::uint16_t>(ColorMode::Grayscale)) {
-        throw ParseError(ErrorCode::UnsupportedFeature,
-                         "unsupported color mode " +
-                             std::string(colorModeName(header.mode())) +
-                             " (this release reads RGB and grayscale)",
-                         24);
-    }
+    validateModeDepth(header);
     if (header.channels < header.colorChannels()) {
         throw ParseError(ErrorCode::InvalidHeader,
                          "channel count " + std::to_string(header.channels) +
                              " is smaller than the " +
                              std::to_string(header.colorChannels()) +
-                             " color channels required by the mode",
+                             " color channels required by the " +
+                             std::string(colorModeName(header.mode())) +
+                             " color mode",
                          12);
     }
     document.header = header;
@@ -1382,11 +1456,45 @@ void parseLayerAndMask(Cursor& cursor, Document& document,
     // optional layer-and-mask section is parsed so an absent (zero-length)
     // layer section cannot report a document with alpha as non-transparent.
     document.mergedTransparency = header.channels > header.colorChannels();
+    if (header.mode() == ColorMode::Multichannel) {
+        document.diagnostics.add(
+            Severity::Info, DiagnosticCode::UnsupportedFeature,
+            "multichannel document: all " +
+                std::to_string(header.channels) +
+                " planes are exposed as color/spot channels; the mode has no "
+                "transparency channel",
+            12);
+    } else if (header.mode() != ColorMode::RGB &&
+               header.mode() != ColorMode::Grayscale &&
+               header.channels > header.colorChannels() + 1U) {
+        // RGB and grayscale keep their pre-existing silent behaviour for
+        // extra channels, so a corpus file that already read cleanly does not
+        // gain an observation. For the modes added in 0.2.0 this is new
+        // information worth reporting.
+        document.diagnostics.add(
+            Severity::Info, DiagnosticCode::InvalidValue,
+            "header declares " + std::to_string(header.channels) +
+                " channels for " + std::string(colorModeName(header.mode())) +
+                " mode; plane " + std::to_string(header.colorChannels()) +
+                " is the transparency channel (-1) and the remaining " +
+                std::to_string(header.channels - header.colorChannels() - 1U) +
+                " keep their plane index as the channel id",
+            12);
+    }
     if (header.depth == 32U) {
         document.diagnostics.add(
             Severity::Info, DiagnosticCode::UnsupportedBitDepth,
             "32-bit channels are exposed as native big-endian IEEE-754 binary32 "
-            "bytes; conversion is the caller's decision");
+            "bytes; conversion is the caller's decision",
+            22);
+    }
+    if (header.depth == 1U) {
+        document.diagnostics.add(
+            Severity::Info, DiagnosticCode::UnsupportedBitDepth,
+            "1-bit bitmap samples are exposed as one byte per sample holding "
+            "the stored bit (Photoshop sets the bit for inked pixels); the "
+            "bit is not rescaled or inverted",
+            22);
     }
 
     const std::uint32_t colorModeLength =
@@ -1395,9 +1503,11 @@ void parseLayerAndMask(Cursor& cursor, Document& document,
         throw ParseError(ErrorCode::Truncated,
                          "color mode data is truncated", cursor.offset());
     }
+    const std::uint64_t colorModeOffset = cursor.offset();
     const auto colorModeData =
         cursor.bytes(colorModeLength, "color mode data");
     document.colorModeData.assign(colorModeData.begin(), colorModeData.end());
+    reportColorModeData(document, colorModeOffset);
 
     parseResources(cursor, document);
 

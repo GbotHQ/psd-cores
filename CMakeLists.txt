@@ -2,7 +2,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(psd-core
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Neutral PSD/PSB reader and writer"
     LANGUAGES CXX)
 
@@ -105,6 +105,11 @@ if(PSD_CORE_BUILD_TOOLS)
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/fuzz)
     psd_core_enable_warnings(psd-core-validate)
+
+    add_executable(psd-core-bench tools/psd-bench.cpp)
+    target_link_libraries(psd-core-bench PRIVATE psd-core)
+    target_compile_features(psd-core-bench PRIVATE cxx_std_20)
+    psd_core_enable_warnings(psd-core-bench)
 endif()
 
 if(PSD_CORE_BUILD_TESTS)
@@ -117,7 +122,10 @@ if(PSD_CORE_BUILD_TESTS)
         tests/test_reader_errors.cpp
         tests/test_fuzz_regressions.cpp
         tests/test_zip.cpp
+        tests/test_color_modes.cpp
+        tests/test_ae_parity.cpp
         tests/test_writer.cpp
+        tests/test_writer_breadth.cpp
         tests/test_writer_roundtrip.cpp)
     target_link_libraries(psd-core-tests PRIVATE psd-core)
     target_compile_features(psd-core-tests PRIVATE cxx_std_20)

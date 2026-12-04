@@ -201,6 +201,38 @@ const char* colorModeName(ColorMode mode) noexcept {
     return "unknown";
 }
 
+bool isKnownColorMode(std::uint16_t value) noexcept {
+    switch (static_cast<ColorMode>(value)) {
+    case ColorMode::Bitmap:
+    case ColorMode::Grayscale:
+    case ColorMode::Indexed:
+    case ColorMode::RGB:
+    case ColorMode::CMYK:
+    case ColorMode::Multichannel:
+    case ColorMode::Duotone:
+    case ColorMode::Lab:
+        return true;
+    }
+    return false;
+}
+
+bool colorModeAllowsDepth(ColorMode mode, std::uint16_t depth) noexcept {
+    switch (mode) {
+    case ColorMode::Bitmap:
+        return depth == 1U;
+    case ColorMode::Indexed:
+        return depth == 8U;
+    case ColorMode::Grayscale:
+    case ColorMode::RGB:
+    case ColorMode::CMYK:
+    case ColorMode::Multichannel:
+    case ColorMode::Duotone:
+    case ColorMode::Lab:
+        return depth == 8U || depth == 16U || depth == 32U;
+    }
+    return false;
+}
+
 const char* compressionName(Compression compression) noexcept {
     switch (compression) {
     case Compression::Raw:
@@ -256,9 +288,29 @@ std::uint16_t Header::colorChannels() const noexcept {
         return 3;
     case ColorMode::CMYK:
         return 4;
+    case ColorMode::Multichannel:
+        // Every plane of a multichannel document is a color/spot plane; the
+        // mode has no transparency channel.
+        return channels;
     default:
         return 1;
     }
+}
+
+std::vector<std::int16_t> compositeChannelIds(const Header& header) {
+    const std::uint16_t base = header.colorChannels();
+    std::vector<std::int16_t> ids;
+    ids.reserve(header.channels);
+    for (std::uint16_t index = 0; index < header.channels; ++index) {
+        if (index < base || header.mode() == ColorMode::Multichannel) {
+            ids.push_back(static_cast<std::int16_t>(index));
+        } else if (index == base) {
+            ids.push_back(-1);
+        } else {
+            ids.push_back(static_cast<std::int16_t>(index));
+        }
+    }
+    return ids;
 }
 
 std::string fourccToString(const std::array<char, 4>& code) {
@@ -284,7 +336,7 @@ std::span<const std::byte> ChannelData::row(std::uint32_t y) const noexcept {
 
 std::uint8_t ChannelData::sample8(std::uint32_t x,
                                   std::uint32_t y) const noexcept {
-    if (depth != 8U) {
+    if (depth != 8U && depth != 1U) {
         return 0;
     }
     const auto rowBytesView = row(y);
@@ -338,6 +390,23 @@ Document::findResource(std::uint16_t id) const noexcept {
         }
     }
     return nullptr;
+}
+
+std::optional<IndexedColorTable>
+Document::indexedColorTable() const noexcept {
+    if (header.mode() != ColorMode::Indexed || colorModeData.size() < 768U) {
+        return std::nullopt;
+    }
+    IndexedColorTable table;
+    for (std::size_t index = 0; index < 256U; ++index) {
+        table.entries[index][0] =
+            std::to_integer<std::uint8_t>(colorModeData[index]);
+        table.entries[index][1] =
+            std::to_integer<std::uint8_t>(colorModeData[256U + index]);
+        table.entries[index][2] =
+            std::to_integer<std::uint8_t>(colorModeData[512U + index]);
+    }
+    return table;
 }
 
 const Channel* Document::findCompositeChannel(std::int16_t id) const noexcept {

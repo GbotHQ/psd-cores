@@ -661,7 +661,7 @@ PSD_TEST(writer_missing_composite_is_explicit) {
                bytesOf({1, 2}), "composite-less layer");
 }
 
-PSD_TEST(writer_rejects_undecoded_and_zip_channels) {
+PSD_TEST(writer_rejects_undecoded_channels) {
     psd::Document document = grayDocument(1, 1, 8);
     psd::Layer layer;
     layer.psdId = 1;
@@ -674,18 +674,19 @@ PSD_TEST(writer_rejects_undecoded_and_zip_channels) {
                                        {bytesOf({1})});
     psd::WriteOptions options;
 
+    // The compression is supported now, but a channel without decoded samples
+    // cannot be encoded. ZIP writing itself is covered by
+    // tests/test_writer_breadth.cpp.
     auto zipLayer = document;
     zipLayer.layers[0].channels[0].compression = 2;
     zipLayer.layers[0].channels[0].data.reset();
-    expectWriteFailure(ctx, zipLayer, options,
-                       psd::ErrorCode::UnsupportedFeature);
+    expectWriteFailure(ctx, zipLayer, options, psd::ErrorCode::Malformed);
 
-    // A decoded ZIP channel is readable and complete, but the writer still
-    // has no deflate encoder; the caller re-encodes by declaring raw or RLE.
-    auto decodedZipLayer = document;
-    decodedZipLayer.layers[0].channels[0].compression = 3;
-    expectWriteFailure(ctx, decodedZipLayer, options,
-                       psd::ErrorCode::UnsupportedFeature);
+    auto predictedLayer = document;
+    predictedLayer.layers[0].channels[0].compression = 3;
+    predictedLayer.layers[0].channels[0].data.reset();
+    expectWriteFailure(ctx, predictedLayer, options,
+                       psd::ErrorCode::Malformed);
 
     auto missingLayer = document;
     missingLayer.layers[0].channels[0].data.reset();
@@ -695,9 +696,10 @@ PSD_TEST(writer_rejects_undecoded_and_zip_channels) {
     auto zipComposite = document;
     auto zipCompositeImage = mutableComposite(zipComposite);
     zipCompositeImage->compression = 2;
+    zipCompositeImage->channels[0].data.reset();
     zipComposite.composite = zipCompositeImage;
     expectWriteFailure(ctx, zipComposite, options,
-                       psd::ErrorCode::UnsupportedFeature);
+                       psd::ErrorCode::Malformed);
 
     auto missingComposite = document;
     auto missingCompositeImage = mutableComposite(missingComposite);
@@ -713,13 +715,7 @@ PSD_TEST(writer_rejects_unsupported_features) {
                                        {bytesOf({0})});
     psd::WriteOptions options;
 
-    auto depth32 = document;
-    depth32.header.depth = 32;
-    depth32.composite = makeComposite(depth32.header, 0, {0},
-                                      {Bytes(4, std::byte{0})});
-    expectWriteFailure(ctx, depth32, options,
-                       psd::ErrorCode::UnsupportedFeature);
-
+    // A depth change is rejected unless the caller asks for conversion.
     options.depth = 16;
     expectWriteFailure(ctx, document, options,
                        psd::ErrorCode::UnsupportedFeature);
@@ -729,12 +725,14 @@ PSD_TEST(writer_rejects_unsupported_features) {
     expectWriteFailure(ctx, document, options,
                        psd::ErrorCode::UnsupportedVersion);
 
+    // CMYK needs four color planes; a header claiming four with a one-channel
+    // composite is invalid.
     options = {};
     auto cmyk = document;
     cmyk.header.colorMode = static_cast<std::uint16_t>(psd::ColorMode::CMYK);
-    cmyk.header.channels = 4;
+    cmyk.header.channels = 2;
     expectWriteFailure(ctx, cmyk, options,
-                       psd::ErrorCode::UnsupportedFeature);
+                       psd::ErrorCode::InvalidHeader);
 
     options = {};
     auto tooWide = document;
