@@ -1,0 +1,143 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }} / ${{ matrix.build_type }} / zip=${{ matrix.zip }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        build_type: [Release, Debug]
+        zip: ["system", "off"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # tools/test-consumer.sh clones this repository for the FetchContent
+          # mode, which needs the branch ref (a detached single-commit clone
+          # has nothing to clone by name).
+          fetch-depth: 0
+
+      - name: provision
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq ninja-build zlib1g-dev
+              ;;
+            macOS)
+              brew install ninja zlib
+              ;;
+            Windows)
+              # Ninja, CMake, Git, and tar come with the runner image; the
+              # default Visual Studio generator is used for shared libraries.
+              ;;
+          esac
+
+      - name: configure
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ matrix.build_type }}
+          ZIP_MODE: ${{ matrix.zip }}
+        run: |
+          set -euo pipefail
+          extra=()
+          case "$ZIP_MODE" in
+            off)
+              # Deterministic "no zlib on this machine" configuration.
+              extra+=(-DPSD_CORE_ENABLE_ZIP=OFF -DCMAKE_DISABLE_FIND_PACKAGE_ZLIB=ON)
+              ;;
+            system)
+              if [[ "$RUNNER_OS" == "Windows" ]]; then
+                # Upstream applications have no zlib on Windows; this is the
+                # pinned FetchContent fallback, not vcpkg.
+                extra+=(-DPSD_CORE_FETCH_ZLIB=ON)
+              elif [[ "$RUNNER_OS" == "macOS" ]]; then
+                extra+=(-DZLIB_ROOT="$(brew --prefix zlib)")
+              fi
+              ;;
+            *)
+              echo "unknown zip mode: $ZIP_MODE" >&2
+              exit 1
+              ;;
+          esac
+          generator=()
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            generator=(-G Ninja)
+          fi
+          cmake -S . -B build "${generator[@]}" \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DPSD_CORE_BUILD_TESTS=ON -DPSD_CORE_BUILD_TOOLS=ON \
+            "${extra[@]}"
+
+      - name: verify zip capability
+        shell: bash
+        env:
+          ZIP_MODE: ${{ matrix.zip }}
+        run: |
+          set -euo pipefail
+          got=$(grep '^PSD_CORE_ZIP_ENABLED:INTERNAL=' build/CMakeCache.txt | cut -d= -f2)
+          if [[ "$ZIP_MODE" == "off" ]]; then want=OFF; else want=ON; fi
+          if [[ "$got" != "$want" ]]; then
+            echo "ZIP support is $got but the job requires $want" >&2
+            grep -i zlib build/CMakeCache.txt >&2 || true
+            exit 1
+          fi
+
+      - name: build
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ matrix.build_type }}
+        run: cmake --build build --config "$BUILD_TYPE" --parallel 4
+
+      - name: test
+        shell: bash
+        env:
+          BUILD_TYPE: ${{ matrix.build_type }}
+        run: ctest --test-dir build -C "$BUILD_TYPE" --output-on-failure
+
+      - name: consumer test (no install, empty CMAKE_PREFIX_PATH)
+        if: matrix.build_type == 'Release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/psd-core-consumer"
+          bash tools/test-consumer.sh --work "$work"
+
+  shared:
+    name: shared library (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: provision
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build zlib1g-dev
+      - name: configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+      - name: build
+        run: cmake --build build --parallel 4
+      - name: test
+        run: ctest --test-dir build --output-on-failure
+      - name: install and check SONAME
+        run: |
+          set -euo pipefail
+          cmake --install build --prefix "$RUNNER_TEMP/psd-core-shared"
+          test -f "$RUNNER_TEMP/psd-core-shared/lib/libpsd-core.so.0.1.0"
+          test -L "$RUNNER_TEMP/psd-core-shared/lib/libpsd-core.so.0"
+          test -L "$RUNNER_TEMP/psd-core-shared/lib/libpsd-core.so"
