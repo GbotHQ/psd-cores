@@ -1,6 +1,7 @@
 # psd-cores — shared PSD reader/writer
 
-**Status:** P0 complete; P1 reader slice and P2 writer implemented (0.1.0).  
+**Status:** P0/P1/P2/P4 breadth complete; lazy decode remains (0.2.0).
+
 **Repository:** `~/dev/psd-cores`  
 **Library/package:** `psd-core` (`psd-core::psd-core`)  
 **License:** BSD-2-Clause (see `LICENSE`, SPDX headers in every source file).  
@@ -26,31 +27,32 @@ The library owns the format model and the reader/writer. Each consumer owns an
 adapter that maps the neutral model to its own document, caps, rasterization,
 and output formats.
 
-## 1.1 Implementation status (0.1.0)
+## 1.1 Implementation status (0.2.0)
 
-| Area | 0.1.0 |
+| Area | 0.2.0 |
 |---|---|
-| PSD v1 / PSB v2 headers | Read; version, channels, dimensions, depth, mode |
-| RGB and grayscale | Read |
-| 8, 16, 32-bit channels | Read; 32-bit floats are native big-endian binary32 |
-| Raw, RLE, ZIP, and ZIP-with-prediction channels | Read for layer, mask, and merged-image channels at 8, 16, and 32 bits; ZIP prediction is reversed per section 1.3 |
-| Bitmap depth 1, CMYK, Lab, Indexed, Duotone, Multichannel reader | Explicit `UnsupportedFeature` failure (post-0.1) |
+| PSD v1 / PSB v2 headers | Read/write; version, channels, dimensions, depth, mode |
+| Color modes | Read and write Bitmap (depth 1), Grayscale, Indexed, RGB, CMYK, Multichannel, Duotone, and Lab |
+| Channel depths | Read/write 8, 16, and 32-bit; 32-bit samples are native big-endian IEEE-754 binary32; 1-bit Bitmap samples are expanded to one byte per 0/1 sample (section 1.4) |
+| Channel compression | Read raw, RLE, ZIP, and ZIP-with-prediction for layer, mask, and merged-image channels at 8/16/32 bits; read raw and RLE at 1 bit. Write all four at 8/16/32 and raw/RLE at 1 bit (section 1.3) |
+| Merged composite | Read in every mode and depth; one zlib stream or one per plane; written from caller-supplied data |
+| Color mode data | Preserved byte-for-byte. Indexed has a typed color-table accessor; Duotone ink/tone data is opaque and diagnosed as such |
+| Sample-depth conversion | Explicit `WriteOptions::sampleConversion = SampleConversion::Rescale`: 8<->16 and 32->8/16 with documented rounding (section 1.5). No conversion otherwise |
 | Layer records | Rects, blend mode, opacity, fill opacity, clipping, flags, IDs (`lyid`), names (`luni`), section dividers, groups |
-| Layer masks | `-2` and `-3` rects/flags; mask parameters preserved as raw bytes |
+| Layer masks | `-2`/`-3` rects/flags; user and real mask flags have semantic accessors; mask parameters preserved as raw bytes |
 | Unknown additional-info/resource blocks | Preserved byte-for-byte with diagnostics where interpretation is skipped |
 | Image resources, ICC (1039), resolution (1005) | Read; all blocks exposed |
-| Merged composite | Read for raw, RLE, ZIP, and ZIP-with-prediction 8/16/32-bit; written from caller-supplied data |
-| Writer | PSD/PSB RGB and grayscale, 8/16-bit, pixel layers, groups, masks, IDs/names, blend/opacity/fill/clipping/flags, raw and RLE channels; 32-bit, CMYK/Lab, ZIP writing, and sample-depth conversion fail explicitly |
+| Writer | PSD/PSB in all eight modes; 1/8/16/32-bit output as the mode allows; pixel layers, groups, masks, IDs/names, blend/opacity/fill/clipping/flags; raw, RLE, ZIP, and ZIP-with-prediction channels; 16/32-bit layer records in `Lr16`/`Lr32` |
 | Writer unknown blocks | Resources, global additional-info, layer additional-info, blending ranges, and mask extras preserved; dropped blocks reported when `preserveUnknown` is false |
 | Writer destination safety | Full validation/encoding in memory; path writes use a same-directory temporary and rename, so failures leave the destination untouched |
 | Memory budget | Eager bounded decode; `ReadOptions::memoryBudget`, default 1 GiB |
-| Parser safety limits | `kMaxLayerDepth` 128 (deeper groups flattened with a diagnostic); diagnostics capped at 4096 items / 1 KiB message / 512-byte path; saturating `Rect` accessors |
+| Parser safety limits | `kMaxLayerDepth` 128 (deeper groups flattened with a diagnostic); diagnostics capped at 4096 items / 1 KiB message / 512-byte path; saturating `Rect` accessors; 1-bit rows bounded by `(width+7)/8` |
 | Fuzzing | libFuzzer reader and writer round-trip targets under `fuzz/`; bounded campaign and minimized regressions (section 8.1) |
 
 `ReadOptions::decodeChannels` and `decodeComposite` let a caller skip pixel
 decode while keeping structure. Over-budget reads fail with
 `ErrorCode::MemoryBudgetExceeded` instead of returning partially decoded data.
-Lazy/streaming channel decode remains the next P1 slice.
+Lazy/streaming channel decode remains the next P1 slice (section 1.7).
 
 Tests live in `tests/`, fixtures in `tests/fixtures/` with a SHA-256
 `manifest.json`; `tools/generate_fixtures.py` regenerates them at authoring
@@ -60,47 +62,65 @@ Development validation also parsed the 59 PSDs present in the consumer
 checkouts (Sunder/Mica/AnimeEffects/see-through). Layer tree structure matched
 psd-tools exactly, and every decoded raw/RLE channel had the same FNV-1a hash;
 the only extra channels exposed were the zero-area channels on group records.
+The 0.2.0 corpus run repeats this over the same tree (section 8.3).
 
-### 1.2 Writer (P2)
+### 1.2 Writer
 
 The writer serializes the neutral model back to PSD or PSB:
 
-| Feature | P2 |
+| Feature | 0.2.0 |
 |---|---|
 | Formats | PSD v1 and PSB v2 |
-| Color modes | RGB and grayscale |
-| Depths | 8 and 16-bit; sample conversion is not performed |
+| Color modes | Bitmap, Grayscale, Indexed, RGB, CMYK, Multichannel, Duotone, and Lab |
+| Depths | 8/16/32-bit for Grayscale, RGB, CMYK, Multichannel, Duotone, and Lab; 8-bit for Indexed; 1-bit for Bitmap |
+| Sample conversion | Only when `WriteOptions::sampleConversion` is `Rescale` (section 1.5) |
 | Layers | Pixel layers, nested groups (open/closed section records), IDs, Unicode names, visibility flags, opacity, fill opacity, blend fourcc, clipping |
 | Masks | `-2`/`-3` rectangles and flags; mask parameter bytes preserved |
-| Channels | Raw and RLE for layers and the merged composite |
+| Channels | Raw, RLE, ZIP, and ZIP-with-prediction for layers and the merged composite at 8/16/32 bits; raw and RLE at 1 bit |
+| Color mode data | Written verbatim from `Document::colorModeData`; an Indexed document needs its 768-byte color table |
 | Unknown data | Image resources, global/layer additional-info blocks, blending ranges, mask extras, color-mode data, and global layer mask data preserved byte-for-byte |
 | Composite | Caller-supplied `Document::composite`; a missing composite fails with `NotImplemented` unless `writeComposite` is false |
-| Explicit failures | 32-bit depth, CMYK/Lab, ZIP/ZIP-prediction channel writing, missing/undecoded channel data, inconsistent masks/rectangles, and depth conversion |
+| Explicit failures | Missing/undecoded channel data, inconsistent masks/rectangles, a depth change without `Rescale`, an undefined conversion pair, a 1-bit ZIP channel, an Indexed document without a palette, and a 1-bit sample value other than 0/1 |
 
-16-bit layer records are written in an `Lr16` global additional-info block;
-8-bit records stay in the layer info section. Layer IDs, names, fill opacity,
-and section dividers are regenerated from model fields; interpreted source
-blocks are not duplicated. Unknown blocks are emitted verbatim when
-`preserveUnknown` is true and reported through `Diagnostics` when omitted.
-Path writes serialize fully before creating a same-directory temporary and
-renaming it, so a failed write does not create a partial destination.
+16-bit layer records are written in an `Lr16` global additional-info block and
+32-bit records in `Lr32`; 8-bit and 1-bit records stay in the layer info
+section. Layer IDs, names, fill opacity, and section dividers are regenerated
+from model fields; interpreted source blocks are not duplicated. Unknown
+blocks are emitted verbatim when `preserveUnknown` is true and reported through
+`Diagnostics` when omitted. Path writes serialize fully before creating a
+same-directory temporary and renaming it, so a failed write does not create a
+partial destination.
 
-The writer round-trip suite reads every supported fixture (`gray8_1x1`,
-`gray8_rle`, `rgb8_raw`, `rgb8_rle` PSD/PSB, `gray16_raw.psb`,
-`rgb16_rle`, `rgb16_lr16`, `rgba8_rle`, `resources`) and compares headers,
+ZIP output uses one zlib stream per layer channel and one stream for the whole
+merged composite (the framing psd-tools writes and the reader probes for);
+prediction is applied per row over the plane rows, which is identical for the
+single-stream framing. A caller can round-trip a ZIP fixture without touching
+its compression.
+
+The writer round-trip suite reads `gray8_1x1`, `gray8_rle`, `rgb8_raw`,
+`rgb8_rle` PSD/PSB, `gray16_raw.psb`, `rgb16_rle`, `rgb16_lr16`, `rgba8_rle`,
+`resources`, `cmyk8_raw`, `cmyk8_rle`, `cmyk8_zip`, `cmyk16_zip`, `lab8_rle`,
+`indexed8_rle`, and the AnimeEffects corpus fixtures, then compares headers,
 layer trees, IDs/names/groups/masks, decoded channel bytes, resources, and the
-composite. Unsupportable fixtures are asserted to fail with an explicit code
-and no output bytes. Authoring-time validation also opened every supported
-round-trip output, plus 8↔16-bit PSD/PSB conversions, with psd-tools 1.26.0;
-layer trees, layer pixels, composite planes, and preserved resources matched
-the source fixtures (only the expected unknown-key warnings were logged).
+composite. The remaining modes (Bitmap, Duotone, Multichannel, 32-bit Lab) are
+covered byte-exactly by `tests/test_writer_breadth.cpp` instead, because their
+read side intentionally emits an informational diagnostic that the
+"no diagnostics" round-trip fixture loop asserts against.
+Unsupportable fixtures are asserted to fail with an explicit code and no output
+bytes. `tests/test_writer_breadth.cpp` adds byte-exact 32-bit, CMYK/Lab,
+Indexed/Duotone/Multichannel/Bitmap, ZIP, and depth-conversion round-trips.
+Authoring-time validation also opened every supported round-trip output, plus
+8<->16-bit PSD/PSB conversions, with psd-tools 1.26.0; layer trees, layer
+pixels, composite planes, and preserved resources matched the source fixtures
+(only the expected unknown-key warnings were logged). The 0.2.0 encoders were
+cross-checked the same way (section 8.5).
 
-### 1.3 ZIP channel decode
+### 1.3 ZIP channels
 
-Compression 2 (ZIP) and 3 (ZIP with prediction) decode for layer channels,
-layer-mask channels, and the merged composite, in PSD and PSB at 8, 16, and
-32 bits. Each layer channel payload is one zlib stream. The prediction filter
-is reversed per row:
+Compression 2 (ZIP) and 3 (ZIP with prediction) decode and encode for layer
+channels, layer-mask channels, and the merged composite, in PSD and PSB at 8,
+16, and 32 bits. Each layer channel payload is one zlib stream. The prediction
+filter is reversed per row:
 
 | Depth | ZIP with prediction filter |
 |---|---|
@@ -121,6 +141,12 @@ zlib stream covering every plane (what psd-tools writes) and one stream per
 plane (what a per-channel compressor emits). The first stream is probed to
 tell them apart; prediction is applied over `height * channels` rows, which is
 identical for either framing because every plane starts on a row boundary.
+Writing always uses the single-stream framing.
+
+1-bit channels define no bit packing for either ZIP code. A Bitmap-mode file
+whose channel or composite claims ZIP is reported through
+`DiagnosticCode::UnsupportedCompression` and that channel is left undecoded;
+the writer rejects the same combination with `UnsupportedFeature`.
 
 Safety and diagnostics:
 
@@ -135,14 +161,11 @@ Safety and diagnostics:
   not fail the read; a channel is only accepted once its stream inflates to
   exactly the declared size.
 - Prediction sums use unsigned arithmetic at the sample width, so wrap-around
-  is defined and cannot overflow.
+  is defined and cannot overflow. The encoder applies the same rule.
 
 The system zlib is linked privately (`find_package(ZLIB)`); the installed
 CMake package calls `find_dependency(ZLIB)`, so consumers of the static
-library link it automatically. ZIP **writing** is not implemented; the writer
-still rejects compression 2/3 with `UnsupportedFeature` even when the samples
-are decoded, and a caller re-encodes by setting the channel compression to
-raw or RLE (section 1.2).
+library link it automatically.
 
 Fixtures in `tests/fixtures/` cover 8/16/32-bit PSD and PSB ZIP and
 ZIP-with-prediction layers, a ZIP layer mask, a four-channel merged composite,
@@ -150,7 +173,8 @@ a ZIP-prediction composite, single-stream and per-plane composite framing, and
 each failure path. `tests/fixtures/zip_sources.txt` records an FNV-1a hash of
 every source channel in native sample order; `tests/test_zip.cpp` compares
 every decoded channel against it and spot-checks row samples whose prediction
-delta wraps at the sample width.
+delta wraps at the sample width. `tests/test_writer_breadth.cpp` re-encodes
+the ZIP fixtures through the writer and compares every channel byte.
 
 Development validation also decoded two Photoshop-authored documents from
 PhotoshopAPI's MIT test corpus (`Compression_ZipPrediction_16bit.psd` and
@@ -158,6 +182,132 @@ PhotoshopAPI's MIT test corpus (`Compression_ZipPrediction_16bit.psd` and
 one of the 20 layer-channel dumps per file matched psd-tools byte for byte.
 Those files are not vendored: the corpus rule keeps third-party PSD content
 out of the repository.
+
+### 1.4 Color modes, channel counts, and native samples
+
+The reader and writer accept the eight documented color modes. A mode's stored
+sample layout is only defined for the depths below; any other combination is
+rejected with `ErrorCode::InvalidHeader` naming both the mode and the depth
+instead of decoding with a guessed layout.
+
+| Mode | Depth | Color planes | Merged-plane ids |
+|---|---|---|---|
+| Bitmap (0) | 1 | 1 | 0, then -1 alpha, then 4, 5, ... |
+| Grayscale (1) | 8/16/32 | 1 | 0, then -1 alpha, then 2, 3, ... |
+| Indexed (2) | 8 | 1 | 0, then -1 alpha, then 2, 3, ... |
+| RGB (3) | 8/16/32 | 3 | 0, 1, 2, -1, then 4, 5, ... |
+| CMYK (4) | 8/16/32 | 4 | 0..3, -1, then 5, 6, ... |
+| Multichannel (7) | 8/16/32 | every declared channel | 0..N-1; no -1 plane |
+| Duotone (8) | 8/16/32 | 1 | 0, then -1 alpha, then 2, 3, ... |
+| Lab (9) | 8/16/32 | 3 | 0, 1, 2, -1, then 4, 5, ... |
+
+No sample is color-converted, linearized, normalized, or premultiplied. The
+bytes are the file's samples in the file's order:
+
+- **CMYK** is stored ink (cyan, magenta, yellow, black), not RGB.
+- **Lab** is stored L/a/b; 32-bit over-range and negative values are preserved
+  (the writer clamps only when a conversion is explicitly requested).
+- **Indexed** planes are palette indices. `Document::indexedColorTable()`
+  decodes the 768-byte color table, which Photoshop stores as three 256-byte
+  planes rather than 256 interleaved RGB triples. A short table is a warning,
+  not a failure: the index plane still decodes.
+- **Duotone** stores one grayscale density plane. The ink and tone-curve bytes
+  live in the color mode data section, whose layout the specification leaves
+  undocumented; they are preserved verbatim and reported as opaque
+  (`DiagnosticCode::UnsupportedColorMode`), never guessed at or dropped.
+- **Multichannel** planes are all color/spot planes. The mode has no
+  transparency plane, so `Header::colorChannels()` returns the declared
+  channel count and `mergedTransparency` is false.
+- **Bitmap** stores one bit per sample, MSB first, each row padded to a byte
+  boundary. `ChannelData` exposes one byte per sample holding the stored bit
+  (0 or 1); the bit is not inverted (Photoshop sets it for inked pixels) and
+  the sample is not rescaled to 8 bits. Rows wider than 8 pixels therefore
+  exercise the padding on every fixture.
+
+Header validation also rejects a channel count below the mode's color-plane
+count. Extra planes keep their plane index as the channel id; for CMYK, Lab,
+Indexed, Duotone, and Bitmap a header with more than one extra plane is
+reported through an informational diagnostic. RGB and grayscale keep their
+pre-0.2.0 silent behavior for extra channels so existing corpus files do not
+gain observations.
+
+### 1.5 Sample-depth conversion
+
+Conversion is opt-in and never implicit:
+
+- `WriteOptions::depth = 0` follows `Document::header.depth`.
+- A different `depth` without `sampleConversion = Rescale` fails with
+  `ErrorCode::UnsupportedFeature` and a message naming both depths and the
+  option that would allow it.
+- `Rescale` performs one of the defined pairs; every other pair fails with
+  `UnsupportedFeature`.
+
+| Pair | Rule |
+|---|---|
+| 8 -> 16 | `v16 = v8 * 257` (exact; 0 and 255 map to 0 and 65535) |
+| 16 -> 8 | `v8 = (v16 + 128) / 257` (nearest, .5 up; equal to `round(v16 * 255 / 65535)`) |
+| 32 -> 16 | clamp to [0, 1], then `round(v * 65535)` (.5 up) |
+| 32 -> 8 | clamp to [0, 1], then `round(v * 255)` (.5 up) |
+
+Out-of-range 32-bit samples clamp to the endpoints, so an HDR document loses
+its over-range when down-converted. Positive infinity maps to the maximum,
+negative infinity and NaN to 0. 8 -> 32, 16 -> 32, and any conversion to or
+from a 1-bit channel are rejected. The output depth must also remain legal for
+the mode, so an Indexed document cannot be written at 16 bits and a Bitmap
+document cannot be written at 8. The conversion applies to every layer, mask,
+group-section, and composite channel; `tests/test_writer_breadth.cpp` checks
+the boundary values and the mask path, and
+`writer_converted_depth_rescales_every_channel` recomputes every sample of a
+16-bit fixture with the documented formula.
+
+### 1.6 Diagnostics on new paths
+
+- A 32-bit document reports `UnsupportedBitDepth` once, explaining that samples
+  are native binary32 and conversion is the caller's decision.
+- A 1-bit document reports `UnsupportedBitDepth` once, explaining the 0/1
+  expansion and that the bit is not inverted.
+- A Multichannel document reports the plane-to-channel mapping once.
+- A Duotone document reports that the tone/ink data is opaque.
+- Indexed color mode data shorter or longer than 768 bytes is reported; the
+  extra bytes and the index plane are preserved.
+- A header/depth or header/channel-count mismatch fails with
+  `ErrorCode::InvalidHeader` and a message naming the mode, the depth or count,
+  and the rule.
+- Unknown modes fail with `ErrorCode::UnsupportedFeature` listing the
+  documented mode values.
+- 1-bit ZIP reports the unsupported packing per affected channel and leaves
+  that channel undecoded rather than inventing a layout.
+
+### 1.7 Lazy and streaming decode (design, not implemented)
+
+Eager decode remains the only implemented path in 0.2.0. The design for the
+next P1 slice, kept here so the API can be added without breaking consumers:
+
+1. Every `Channel` already records `compression`, `depth`, `dataLength`, and
+   (after this slice) the absolute `dataOffset` of its payload and the plane
+   dimensions the reader computed. A read with `decodeChannels=false` keeps the
+   structure and those spans, and charges only the source bytes it copies.
+2. A new additive entry point
+   `Result<std::shared_ptr<const ChannelData>> decodeChannel(
+   std::span<const std::byte> file, const Channel&, std::uint32_t width,
+   std::uint32_t height, std::uint64_t budget)` decodes one channel on demand.
+   Its memory bound is one channel's decoded size plus the zlib window
+   (64 KiB), charged before allocation. `read()` keeps its current signature.
+3. A `psd::Reader` owner (memory or path) holds the source bytes and the
+   structure-only `Document`, and exposes `decodeChannel(index)` and
+   `decodeCompositeChannel(id)` with the same per-call budget. A file-backed
+   owner can use pread for raw channels; RLE and ZIP still need their stream's
+   compressed bytes, so the bound is the channel payload, not the whole file.
+4. Region decode is only incremental for raw channels. RLE and ZIP require the
+   full channel stream because row offsets and the prediction filter are
+   sequential. The region API is therefore defined over decoded `ChannelData`
+   (`row(y)` already exists) and `Reader::decodeRegion` is deferred until a
+   consumer needs it; promising it for every codec would be a false bound.
+5. The eager path remains the default; a lazy reader must produce byte-identical
+   `ChannelData` for every fixture, which the existing `zip_sources.txt` /
+   `mode_sources.txt` hashes already cover.
+
+This is remaining work, not a claimed feature.
 
 ## 2. Non-negotiable rules
 
@@ -189,11 +339,12 @@ out of the repository.
 ### 3.1 v1 reader
 
 - PSD and PSB; PSD version 1 and PSB version 2.
-- RGB, grayscale, CMYK, and Lab; duotone/multichannel via grayscale/mapped
-  fallback where the file permits.
-- 8, 16, and 32-bit channels. 32-bit float data is exposed as native channel
+- Bitmap (1-bit), grayscale, Indexed, RGB, CMYK, Multichannel, Duotone, and
+  Lab, with the mode/depth rules in section 1.4.
+- 1, 8, 16, and 32-bit channels. 32-bit float data is exposed as native channel
   data; conversion is an adapter decision.
-- Raw, RLE, ZIP, and ZIP-with-prediction channel compression.
+- Raw, RLE, ZIP, and ZIP-with-prediction channel compression (raw and RLE for
+  1-bit data).
 - Pixel layers, groups/folders, layer masks, vector masks (structurally), and
   merged composite.
 - Layer IDs (`lyid`), Unicode names (`luni`), visibility, opacity, blend mode,
@@ -205,10 +356,11 @@ out of the repository.
 
 ### 3.2 v1 writer
 
-- PSD and PSB; RGB and grayscale; 8 and 16-bit. CMYK/Lab writing is post-v1.
+- PSD and PSB; all eight color modes at the depths section 1.4 defines.
 - Pixel layers, groups, masks, stable layer IDs, names, visibility, opacity,
   blend modes in the supported set, clipping, and flags.
-- Raw and RLE channel writing in v1; ZIP writing may follow.
+- Raw, RLE, ZIP, and ZIP-with-prediction channel writing; explicit sample-depth
+  conversion (section 1.5).
 - Preserve unknown additional-info/resource blocks when round-tripping; report
   blocks that cannot be preserved.
 - Write the merged composite from caller-supplied data or an explicit
@@ -227,7 +379,7 @@ out of the repository.
 ## 4. Model and API shape
 
 The exact API is not frozen; this is the intended shape. The installed headers
-(`include/psd/`) are authoritative for 0.1.0; they add `LayerKind::Fill`,
+(`include/psd/`) are authoritative for 0.2.0; they add `LayerKind::Fill`,
 `SectionDivider`, `Layer::serializedIndex`, `Layer::groupSection` (the opening
 bounding record of a group), block signatures/data offsets, and `Diagnostics`
 accessors beyond the sketch below.
@@ -410,6 +562,28 @@ Repository: `~/dev/psd-cores`.
 - The library owns parser/writer/corpus/fuzz CI. Each app owns its adapter and
   integration tests against its pinned version.
 - Release note includes migrations and parser behavior changes.
+
+### 6.1 0.2.0 changes for consumers
+
+Everything is additive except the two behavior changes called out below.
+
+- `WriteOptions::sampleConversion` (`None` by default). A caller that previously
+  relied on `WriteOptions::depth` with a different depth failing can now opt in;
+  the default failure mode and its `UnsupportedFeature` code are unchanged.
+- `Header::colorChannels()` returns the declared channel count for
+  Multichannel (RGB/Lab were already 3 and CMYK 4). Code that assumed every
+  non-RGB mode had one color plane gets the correct Multichannel count.
+- **Behavior:** a group's `Layer::rect` is now the closing record's rectangle
+  (the record `serializedIndex` points at); `Layer::groupSection->rect` is the
+  opening bounding record. Both records now round-trip. Previously the closing
+  rectangle was discarded and the opening rectangle was used for both.
+- **Behavior:** documents that used to fail with `UnsupportedFeature` (32-bit,
+  CMYK, Lab, Indexed, Duotone, Multichannel, Bitmap, ZIP writing) now read or
+  write. A consumer that used that error as a capability probe should check the
+  new documented failure list in section 8.4 instead.
+- New API: `isKnownColorMode`, `colorModeAllowsDepth`, `compositeChannelIds`,
+  `Document::indexedColorTable`, `Mask::real*` flag accessors.
+- New development tool: `psd-core-bench` (not installed).
 - Security fixes are released as patches; consumers update when they can.
 
 Consumption pattern:
@@ -456,9 +630,11 @@ sidecars stay in the app.
 - Fixtures generated with psd-tools (dev-only), Photoshop versions named in each
   consumer's compatibility matrix, CC0/public-domain PSDs, and synthetic edge
   cases.
-- Coverage: PSD/PSB, 8/16/32-bit read, layers/groups/masks/IDs, clipping, group
-  blend, unknown blocks, raw/RLE/ZIP channels, malformed/truncated files,
-  oversized dimensions, and writer round-trips.
+- Coverage: PSD/PSB; Bitmap/grayscale/Indexed/RGB/CMYK/Multichannel/Duotone/Lab;
+  1/8/16/32-bit read and write; layers/groups/masks/IDs; clipping; group blend;
+  unknown blocks; raw/RLE/ZIP/ZIP-with-prediction channels; sample-depth
+  conversion; malformed/truncated files; oversized dimensions; writer
+  round-trips.
 - Cross-app tests: each adapter imports the same fixture and reports structure;
   the library does not compare app renderings.
 - Black-box comparison with AnimeEffects and Mica on their fixtures validates
@@ -467,8 +643,11 @@ sidecars stay in the app.
 - Performance: bounded memory, streaming channels, no full-document copies.
 - Corpus licensing: do not vendor research-only or unclear-license PSDs; use
   generated fixtures where possible.
+- Ground truth: every generated fixture's stored samples are recorded as FNV-1a
+  hashes written from the source arrays and independently checked against
+  psd-tools' decode at generation time (section 8.2).
 
-### 8.1 Fuzzing and 0.1.0 hardening
+### 8.1 Fuzzing and 0.1.0-0.2.0 hardening
 
 `fuzz/` contains libFuzzer targets; the normal test build does not link the
 fuzzer runtime (the CMake option is off by default and requires Clang):
@@ -479,11 +658,11 @@ fuzzer runtime (the CMake option is off by default and requires Clang):
   target asserts that layer depth stays within `kMaxLayerDepth`, writer output
   parses, the write/read model digest (headers, resources, unknown blocks,
   layers, masks, channel bytes, composite) is unchanged, and a documented
-  unsupported depth conversion emits no output.
+  implicit depth change emits no output.
 - `psd-fuzz-writer` uses documents accepted by the reader and exercises the
   option matrix: same-format round-trip with preserved unknowns and the
   composite, the opposite PSD/PSB container with unknowns dropped and no
-  composite, plus a rejected depth conversion. Successful output must parse and
+  composite, plus an implicit depth change that must be rejected. Successful output must parse and
   preserve the digest; failed writes must leave the stream empty.
 - `fuzz/generate_seeds.py` adds deterministic deep-nesting and extreme-rectangle
   seeds that byte mutation rarely produces. `fuzz/psd.dict` carries PSD/PSB
@@ -553,31 +732,146 @@ depth-limit leaves, extreme rectangles, writer depth parity, alpha without a
 layer section), `tests/test_model.cpp` (diagnostics bounds), and a 341-byte
 reader artifact in `tests/fixtures/fuzz/` with its own SHA-256 manifest.
 
-Corpus validation uses the development tool (built by
+### 8.2 Fixture ground truth
+
+`tools/generate_fixtures.py` records two independent source tables:
+
+- `tests/fixtures/zip_sources.txt` for the ZIP fixtures (section 1.3).
+- `tests/fixtures/mode_sources.txt` for every mode/depth/compression fixture:
+  `cmyk8_raw`, `cmyk8_rle`, `cmyk8_zip`, `cmyk16_zip`, `lab8_rle`, `lab32_raw`,
+  `indexed8_rle`, `duotone8_raw`, `multichannel8_raw`, `multichannel16_rle`,
+  `bitmap1_raw`, and `bitmap1_rle`.
+
+Each row records the owner (layer or composite), file, layer name, channel id,
+dimensions, depth, and the FNV-1a hash of the samples psd-core exposes. The
+generator writes the hash from the source array and first checks psd-tools'
+independent decode of the same plane against it, so a passing C++ comparison
+means both implementations agree with the authored image, not merely with each
+other. `tests/test_color_modes.cpp` walks every recorded channel and compares
+the bytes, dimensions, and depth. It also checks the mode semantics that a
+hash cannot express: the Indexed palette accessor, Duotone data preservation,
+Multichannel plane ids and the absent alpha plane, 1-bit expansion and row
+padding, over-range 32-bit Lab samples, and the diagnostics for ambiguous
+data.
+
+Malformed fixtures cover a short Indexed palette, a bad Duotone tone payload,
+Bitmap/Indexed/Multichannel depth mismatches, a CMYK channel count below four,
+an unknown color mode, a 1-bit channel claiming ZIP, a 32-bit color-mode-data
+length past the end of the file, and a PSB layer-channel length past the end of
+its section.
+
+### 8.3 AnimeEffects differential corpus and read report
+
+AnimeEffects imports only PSD v1, RGB, 8-bit, raw/RLE, layered, flattened, or
+masked documents. `tools/generate_fixtures.py` records psd-tools' decode of the
+six fixtures that match that shape (`rgb8_raw`, `rgb8_rle`, `resources`,
+`ae_flattened_rgb8_raw`, `ae_flattened_rgb8_rle`, `ae_masked_rgb8_rle`) in
+`tests/fixtures/ae_corpus.txt`: header, layer order and parents, names, ids,
+rectangles, opacity, fill opacity, blend fourcc, clipping, flags, mask
+rectangles/defaults/flags, the real-mask rectangle and flags, and the FNV-1a
+hash of every layer, mask, and composite channel.
+
+`tests/test_ae_parity.cpp` compares all of it and additionally requires zero
+reader diagnostics on these valid files. A group is modeled as one layer built
+from its closing record with the opening bounding record in `groupSection`, so
+both records' rectangles and blocks round-trip and the group rectangle is
+compared like any other layer field.
+
+Corpus validation and the read report use the development tools (built by
 `PSD_CORE_BUILD_TOOLS`, on by default at top level):
 
 ```sh
-heavygate --build -- cmake --build build -j8
+heavygate --build --tree build -- cmake --build build -j8
 build/psd-core-validate --budget-mb 4096 --roundtrip <dir-or-file>...
+build/psd-core-bench --corpus tests/fixtures/ae_corpus.txt     --fixture-dir tests/fixtures --iterations 200
 ```
 
 At 0.1.0 all 36 PSD/PSB files in the Sunder/Mica/AnimeEffects/see-through
 checkouts read successfully with a 4 GiB budget, and all 36 reproduced the same
 model digest after a writer round-trip (0 unsupported, 0 mismatches).
+`psd-core-bench` prints per-file minimum/median/mean read time, decoded channel
+bytes, and the process peak RSS; it is a report, not a ctest gate, and makes no
+timing assertions. The 0.2.0 measurements are recorded in section 8.5.
 
-Known unsupported paths and explicit behavior:
+### 8.4 Known unsupported paths
 
 | Path | Reader | Writer |
 |---|---|---|
-| ZIP / ZIP-with-prediction writing | Read fully for layers, masks, and the merged image (section 1.3) | `UnsupportedFeature`; re-encode by setting the channel compression to raw or RLE |
-| 32-bit depth | Read; samples are native big-endian binary32 | `UnsupportedFeature` (`NotImplemented` for depth conversion) |
-| CMYK, Lab, Indexed, Duotone, Multichannel, bitmap depth 1 | `UnsupportedFeature` | `UnsupportedFeature` |
+| Lazy/streaming channel decode | Structure-only reads exist (`decodeChannels`/`decodeComposite` off); design in section 1.7 | n/a |
 | Group nesting > `kMaxLayerDepth` | Flattened at the enclosing level with `LayerStructureRepaired` | `UnsupportedFeature`; flatten the model |
-| 8<->16-bit or 32->8/16 sample conversion | n/a | `UnsupportedFeature`; no requantization |
 | Vector/user mask parameters | Preserved as raw mask `extra` bytes with `UnsupportedMaskParameters` | Preserved verbatim |
 | Missing composite | Null composite, `MissingComposite` diagnostic | `NotImplemented` unless `writeComposite=false` |
-| Writer memory | n/a; channels decode under the caller budget | Complete file buffered in memory before the destination is touched; no writer budget option in 0.1.0 |
+| Duotone ink/tone curve | Preserved verbatim; not interpreted (undocumented layout) | Preserved verbatim |
+| Indexed palette shorter than 768 bytes | Warning; index plane still decodes | `Malformed` (a valid Indexed file needs its table) |
+| 1-bit ZIP channels | `UnsupportedCompression` diagnostic; channel undecoded | `UnsupportedFeature` |
+| 8->32, 16->32, or any 1-bit conversion | n/a | `UnsupportedFeature` |
+| Writer memory | n/a; channels decode under the caller budget | Complete file buffered in memory before the destination is touched; no writer budget option yet |
 | Diagnostics overflow | Retained items capped; `suppressed()` reports the rest | Same cap in writer diagnostics |
+
+### 8.5 Read-time and memory report (0.2.0)
+
+Command (2000 in-memory parses per file, Clang RelWithDebInfo, this host):
+
+```sh
+build/psd-core-bench --corpus tests/fixtures/ae_corpus.txt \
+    --fixture-dir tests/fixtures --iterations 2000
+```
+
+| file | bytes | decoded | layers | min ms | median ms | mean ms |
+|---|---|---|---|---|---|---|
+| ae_flattened_rgb8_raw.psd | 138 | 90 | 0 | 0.008 | 0.009 | 0.023 |
+| ae_flattened_rgb8_rle.psd | 183 | 90 | 0 | 0.017 | 0.018 | 0.020 |
+| ae_masked_rgb8_rle.psd | 622 | 228 | 2 | 0.066 | 0.067 | 0.078 |
+| resources.psd | 580 | 84 | 1 | 0.048 | 0.049 | 0.056 |
+| rgb8_raw.psd | 523 | 245 | 1 | 0.027 | 0.028 | 0.033 |
+| rgb8_rle.psd | 1718 | 471 | 4 | 0.161 | 0.165 | 0.186 |
+
+Summary: 6 files, 3,764 input bytes, 1,208 decoded channel bytes, 0.395 ms
+mean total per corpus pass, peak RSS 7.7 MiB (`ru_maxrss`, which includes the
+test process and never drops; the before-read value was also 7.7 MiB).
+Structure-only (`decodeChannels`/`decodeComposite` off) is 0.203 ms mean total.
+Medians on this host vary by roughly 10% between runs; the numbers are a
+report, not a threshold.
+
+AnimeEffects' own reader was not measured: its `PSDReader` depends on Qt and
+the AnimeEffects image types, and the tree is read-only GPLv3, so a throwaway
+harness outside the tree would have required copying GPL code. The migration
+budget is instead stated as: parsing the whole AE-importable corpus stays well
+under one millisecond on this host and peak RSS does not rise above the process
+baseline. Both hold with three orders of magnitude of headroom. AnimeEffects
+also converts to `QImage`, which psd-core deliberately does not do, so a
+parse-only comparison would not be like-for-like even if it were available.
+
+The numbers are a report, not a gate: `psd-core-bench` is a development tool
+and no ctest case asserts a timing threshold.
+
+Authoring-time encoder cross-check (psd-tools 1.26.0, a separate implementation):
+a document read from each of `zip8_rgb`, `zip16_rgb`, `zip32_rgb`,
+`cmyk8_zip`, `cmyk16_zip`, `lab32_raw`, `bitmap1_rle`, `indexed8_rle`, and
+`ae_masked_rgb8_rle` was written back with the writer, and psd-tools decoded the
+output: header, color-mode data, every composite plane, and every layer and mask
+channel were byte-identical to its decode of the input. A 16->8 conversion of
+`rgb16_rle` written by the writer matched `(v16 + 128) / 257` for every
+composite plane and layer channel when psd-tools decoded it. This checks the
+ZIP and prediction *encoders* against an independent decoder rather than only
+against psd-core's own decoder.
+
+
+### 8.6 Fuzz campaign (0.2.0)
+
+The 0.2.0 campaign rebuilt both targets with ASan/UBSan and ran 60 s per target
+over the fixture corpus plus generated seeds (`-timeout=10 -max_len=262144
+-rss_limit_mb=0 -malloc_limit_mb=512`). The copied corpus contained 1,108
+reader and 1,164 writer files after earlier runs' added units:
+
+- reader: 94,497 executed units, peak RSS 218 MiB, 0 artifacts.
+- writer: 134,171 executed units, peak RSS 407 MiB, 0 artifacts.
+
+No crashes, hangs, sanitizer reports, or OOM. Because every mode fixture is
+copied into the corpus, the campaign also exercises the new paths: a parsed
+Bitmap/CMYK/Lab/Indexed/Duotone/Multichannel document is written back and
+re-read, and an implicit depth change must still fail without output.
+
 
 ## 9. Licensing
 
@@ -610,26 +904,29 @@ decision before 1.0.
 - Corpus generator and fixture manifest.
 - **Exit:** `find_package(psd-core CONFIG)` consumer builds; verified.
 
-### P1 — Reader — **first slice complete**
+### P1 — Reader — **breadth complete**
 
 - Header, resources, layer records, groups, masks, IDs.
-- Raw/RLE channels; 8/16/32-bit; PSD/PSB; `Lr16`/`Lr32`.
+- Raw/RLE/ZIP/ZIP-prediction channels; 1/8/16/32-bit; all eight color modes;
+  PSD/PSB; `Lr16`/`Lr32`.
 - Eager decode under a caller memory budget; `decodeChannels` and
   `decodeComposite` opt-outs.
-- **Exit so far:** corpus fixtures parse; malformed/truncated inputs fail with
-  diagnostics; ASan/UBSan clean on the test suite; structure and raw/RLE pixel
-  output cross-checked against psd-tools on 59 real consumer PSDs.
-- **Remaining P1:** lazy/streaming channels, bitmap depth 1 and CMYK/Lab
-  readers. Fuzz targets, regression tests, and a
-  bounded fuzz gate are in place (section 8.1).
+- **Exit:** corpus fixtures parse; malformed/truncated inputs fail with
+  diagnostics; ASan/UBSan clean on the test suite; structure and channel bytes
+  cross-checked against psd-tools on the generated corpus and 59 real consumer
+  PSDs; every mode/depth/compression path has a recorded sample hash.
+- **Remaining P1:** lazy/streaming channels (design in section 1.7).
 
-### P2 — Writer and round-trip
+### P2 — Writer and round-trip — **complete**
 
-- PSD/PSB writer for raster layers/groups/masks/IDs, 8/16-bit, raw/RLE.
+- PSD/PSB writer for raster layers/groups/masks/IDs in all eight color modes at
+  their legal depths.
+- Raw, RLE, ZIP, and ZIP-with-prediction channel writing; explicit
+  sample-depth conversion.
 - Preserve unknown blocks; report what cannot be preserved.
 - Round-trip structure and pixels; no silent loss.
-- **Exit:** combined corpus imports and re-exports; consumer round-trip fixtures
-  pass.
+- **Exit:** combined corpus imports and re-exports; consumer round-trip
+  fixtures pass.
 
 ### P3 — Adapters and migration
 
@@ -640,11 +937,15 @@ decision before 1.0.
 - **Exit:** no app runs three parsers; each app has a pinned library version and
   its own integration tests.
 
-### P4 — Breadth and hardening
+### P4 — Breadth and hardening — **complete except lazy decode**
 
-- 32-bit read, CMYK/Lab read, text/smart-object/adjustment structural exposure,
-  PSB writer breadth, optional ZIP writing.
-- Fuzz, performance, security, and compatibility hardening.
+- 32-bit, CMYK/Lab/Indexed/Duotone/Multichannel/1-bit read and write,
+  text/smart-object/adjustment structural exposure, PSB writer breadth, ZIP
+  writing, explicit depth conversion.
+- AnimeEffects differential corpus, read-time/memory report, fuzz and security
+  hardening.
+- **Remaining:** lazy/streaming channels (section 1.7) and the `compose`
+  module, which is still an optional sketch rather than an implementation.
 - **Exit:** 1.0 criteria: one core, one writer, no app caps in core, combined
   corpus/fuzz clean, license/provenance complete.
 

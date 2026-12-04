@@ -77,6 +77,16 @@ enum class ColorMode : std::uint16_t {
 
 [[nodiscard]] const char* colorModeName(ColorMode mode) noexcept;
 
+/// Whether `value` is one of the color modes the PSD specification defines
+/// (0, 1, 2, 3, 4, 7, 8, 9).
+[[nodiscard]] bool isKnownColorMode(std::uint16_t value) noexcept;
+
+/// Whether the mode's stored sample layout is defined at `depth`. Bitmap is
+/// 1-bit only, Indexed is 8-bit only, and every other documented mode reads
+/// and writes 8, 16, or 32-bit samples.
+[[nodiscard]] bool colorModeAllowsDepth(ColorMode mode,
+                                        std::uint16_t depth) noexcept;
+
 enum class Compression : std::uint16_t {
     Raw = 0,
     RLE = 1,
@@ -98,9 +108,21 @@ struct Header {
     [[nodiscard]] constexpr ColorMode mode() const noexcept {
         return static_cast<ColorMode>(colorMode);
     }
-    /// Number of color channels for the mode (3 for RGB, 1 for grayscale).
+    /// Number of color channels the mode stores before the optional alpha and
+    /// further extra channels: 3 for RGB and Lab, 4 for CMYK, 1 for Bitmap,
+    /// Grayscale, Indexed and Duotone, and every declared channel for
+    /// Multichannel (which has no transparency channel of its own).
     [[nodiscard]] std::uint16_t colorChannels() const noexcept;
 };
+
+/// Merged-image channel ids in stored plane order.
+///
+/// The first `colorChannels()` planes keep their index. In every mode except
+/// Multichannel the next plane is the transparency channel and gets id -1;
+/// further planes keep their index (4, 5, ...). A Multichannel document has no
+/// transparency plane, so every plane keeps its index.
+[[nodiscard]] std::vector<std::int16_t>
+compositeChannelIds(const Header& header);
 
 struct AdditionalInfo {
     std::array<char, 4> signature{{'8', 'B', 'I', 'M'}};
@@ -156,6 +178,25 @@ struct Mask {
     [[nodiscard]] bool parametersApplied() const noexcept {
         return (flags & 0x10U) != 0;
     }
+
+    // The real-mask flag byte has the same layout as `flags` but describes the
+    // combined vector/pixel mask. These accessors read `realFlags`; using the
+    // user-mask accessors on it would report the wrong bits.
+    [[nodiscard]] bool realPositionRelativeToLayer() const noexcept {
+        return (realFlags & 0x01U) != 0;
+    }
+    [[nodiscard]] bool realDisabled() const noexcept {
+        return (realFlags & 0x02U) != 0;
+    }
+    [[nodiscard]] bool realInverted() const noexcept {
+        return (realFlags & 0x04U) != 0;
+    }
+    [[nodiscard]] bool realFromRender() const noexcept {
+        return (realFlags & 0x08U) != 0;
+    }
+    [[nodiscard]] bool realParametersApplied() const noexcept {
+        return (realFlags & 0x10U) != 0;
+    }
 };
 
 /// Decoded planar channel. Samples are stored in their native PSD form:
@@ -165,9 +206,16 @@ struct Mask {
 struct ChannelData {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    /// Native document depth: 1, 8, 16, or 32.
+    ///
+    /// A 1-bit (Bitmap mode) channel is expanded at read time to one byte per
+    /// sample holding the stored bit, 0 or 1; the samples are not rescaled to
+    /// 8 bits and the bit is not inverted (Photoshop sets the bit for inked
+    /// pixels).
     std::uint16_t depth = 8;
     std::vector<std::byte> bytes;
 
+    /// Bytes per stored sample: 1 for depth 1 and 8, 2 for 16, 4 for 32.
     [[nodiscard]] std::size_t bytesPerSample() const noexcept {
         return depth == 32 ? 4U : (depth == 16 ? 2U : 1U);
     }
@@ -175,6 +223,7 @@ struct ChannelData {
         return static_cast<std::size_t>(width) * bytesPerSample();
     }
     [[nodiscard]] std::span<const std::byte> row(std::uint32_t y) const noexcept;
+    /// 8-bit sample, or the stored 0/1 bit of a 1-bit channel.
     [[nodiscard]] std::uint8_t sample8(std::uint32_t x,
                                        std::uint32_t y) const noexcept;
     [[nodiscard]] std::uint16_t sample16(std::uint32_t x,
@@ -282,8 +331,21 @@ struct Layer {
     }
 };
 
+/// Color table of an Indexed document, from the color mode data section.
+///
+/// Photoshop stores the table as three 256-byte planes (red, green, blue), not
+/// as 256 interleaved RGB triples; `entries[i]` is the interleaved color of
+/// palette index `i`.
+struct IndexedColorTable {
+    std::array<std::array<std::uint8_t, 3>, 256> entries{};
+};
+
 struct Document {
     Header header;
+    /// Raw color mode data section, preserved byte-for-byte. For Indexed this
+    /// is the 768-byte color table; for Duotone it holds the ink/tone data,
+    /// whose layout the PSD specification leaves undocumented. It is never
+    /// reinterpreted into pixels and never discarded.
     std::vector<std::byte> colorModeData;
     std::vector<ResourceBlock> imageResources;
     std::vector<Layer> layers;
@@ -299,6 +361,11 @@ struct Document {
     [[nodiscard]] const ResourceBlock* iccProfile() const noexcept {
         return findResource(1039);
     }
+    /// Parse the color mode data as an Indexed color table. Returns nullopt
+    /// unless the document is Indexed and the section holds at least 768
+    /// bytes. The reader reports a short table through Diagnostics.
+    [[nodiscard]] std::optional<IndexedColorTable>
+    indexedColorTable() const noexcept;
     [[nodiscard]] const Channel* findCompositeChannel(std::int16_t id) const
         noexcept;
 };

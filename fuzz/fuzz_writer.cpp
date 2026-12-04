@@ -77,7 +77,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
     converted.writeComposite = false;
     expectWrite(document, converted);
 
-    // Documented unsupported conversion; must fail without output.
+    // An implicit depth change is rejected; it must fail without output.
     psd::WriteOptions depthChange;
     depthChange.version = document.header.version;
     depthChange.writeComposite = false;

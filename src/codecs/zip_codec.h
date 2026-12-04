@@ -43,6 +43,18 @@ void reverseZipPrediction(std::span<std::byte> data, std::uint32_t width,
                           std::uint64_t rows, std::uint16_t depth,
                           std::uint64_t offset);
 
+/// Apply the PSD "ZIP with prediction" filter in place: the encoder side of
+/// reverseZipPrediction, with the same row layout and defined wrapping.
+void applyZipPrediction(std::span<std::byte> data, std::uint32_t width,
+                        std::uint64_t rows, std::uint16_t depth,
+                        std::uint64_t offset);
+
+/// Deflate one zlib stream with a default compression level. `offset` and
+/// `what` only describe a failure.
+[[nodiscard]] std::vector<std::byte>
+encodeZlibStream(std::span<const std::byte> payload, std::uint64_t offset,
+                 std::string_view what);
+
 /// Decode one layer or mask channel payload (compression 2 or 3) to planar
 /// sample bytes in the document's native big-endian sample order.
 ///
@@ -51,11 +63,20 @@ void reverseZipPrediction(std::span<std::byte> data, std::uint32_t width,
 /// fails with Truncated, a stream that expands past the declared size fails
 /// with Malformed, and a corrupt stream fails with Malformed. `trailingInput`
 /// reports compressed bytes after the stream, which is a diagnostic rather
-/// than an error (some writers pad the channel).
+/// than an error (some writers pad the channel). 1-bit channels are rejected
+/// with UnsupportedFeature: the ZIP codes have no defined bit packing.
 [[nodiscard]] std::vector<std::byte>
 decodeZipChannel(std::span<const std::byte> payload, std::uint32_t width,
                  std::uint32_t height, std::uint16_t depth, bool prediction,
                  std::uint64_t offset, bool* trailingInput);
+
+/// Encode one channel payload (compression 2 or 3): copy `samples`, apply the
+/// prediction filter when requested, and deflate the result. `samples` holds
+/// `width * height` rows of native big-endian 8/16/32-bit samples.
+[[nodiscard]] std::vector<std::byte>
+encodeZipChannel(std::span<const std::byte> samples, std::uint32_t width,
+                 std::uint32_t height, std::uint16_t depth, bool prediction,
+                 std::uint64_t offset);
 
 /// Decode the merged image ZIP payload for a document with `channelCount`
 /// planes of `width` x `height` samples at `depth`.

@@ -68,8 +68,8 @@ void exercise(const std::span<const std::byte> bytes) {
             encoded.size()),
         options);
 
-    // Depth conversion and 32-bit output are documented failures; a failed
-    // write must never emit bytes.
+    // A depth change without SampleConversion::Rescale is a documented
+    // failure; a failed write must never emit bytes.
     psd::WriteOptions unsupported = options;
     unsupported.depth =
         document.header.depth == 8U ? std::uint16_t{16} : std::uint16_t{8};
