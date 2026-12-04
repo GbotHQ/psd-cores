@@ -109,7 +109,7 @@ Authoring-time validation also opened every supported round-trip output, plus
 8<->16-bit PSD/PSB conversions, with psd-tools 1.26.0; layer trees, layer
 pixels, composite planes, and preserved resources matched the source fixtures
 (only the expected unknown-key warnings were logged). The 0.2.0 encoders were
-cross-checked the same way (section 8.3).
+cross-checked the same way (section 8.5).
 
 ### 1.3 ZIP channels
 
@@ -787,9 +787,9 @@ checkouts read successfully with a 4 GiB budget, and all 36 reproduced the same
 model digest after a writer round-trip (0 unsupported, 0 mismatches).
 `psd-core-bench` prints per-file minimum/median/mean read time, decoded channel
 bytes, and the process peak RSS; it is a report, not a ctest gate, and makes no
-timing assertions. The 0.2.0 measurements are recorded in section 8.4.
+timing assertions. The 0.2.0 measurements are recorded in section 8.5.
 
-### 8.4 Known unsupported paths and measurements
+### 8.4 Known unsupported paths
 
 | Path | Reader | Writer |
 |---|---|---|
@@ -804,7 +804,7 @@ timing assertions. The 0.2.0 measurements are recorded in section 8.4.
 | Writer memory | n/a; channels decode under the caller budget | Complete file buffered in memory before the destination is touched; no writer budget option yet |
 | Diagnostics overflow | Retained items capped; `suppressed()` reports the rest | Same cap in writer diagnostics |
 
-### 0.2.0 read-time and memory report
+### 8.5 Read-time and memory report (0.2.0)
 
 Command (2000 in-memory parses per file, Clang RelWithDebInfo, this host):
 
@@ -853,7 +853,7 @@ ZIP and prediction *encoders* against an independent decoder rather than only
 against psd-core's own decoder.
 
 
-### 0.2.0 fuzz campaign
+### 8.6 Fuzz campaign (0.2.0)
 
 The 0.2.0 campaign rebuilt both targets with ASan/UBSan and ran 60 s per target
 over the fixture corpus plus generated seeds (`-timeout=10 -max_len=262144
