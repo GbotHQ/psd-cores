@@ -54,7 +54,10 @@ elseif(PSD_CONSUMER_MODE STREQUAL "fetchcontent")
             "-DPSD_CORE_GIT_TAG")
     endif()
     include(FetchContent)
-    FetchContent_Declare(psd-core
+    # The content name is psd_core (with an underscore) so that the documented
+    # offline override is FETCHCONTENT_SOURCE_DIR_PSD_CORE, not a name with a
+    # dash in it. The project and target names inside are still psd-core.
+    FetchContent_Declare(psd_core
         GIT_REPOSITORY "${PSD_CORE_GIT_REPOSITORY}"
         GIT_TAG "${PSD_CORE_GIT_TAG}"
         GIT_SHALLOW "${PSD_CORE_GIT_SHALLOW}")
@@ -62,17 +65,18 @@ elseif(PSD_CONSUMER_MODE STREQUAL "fetchcontent")
     # shows the options an application is expected to pin.
     set(PSD_CORE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(PSD_CORE_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-    FetchContent_MakeAvailable(psd-core)
+    FetchContent_MakeAvailable(psd_core)
 
     get_target_property(_psd_core_source psd-core SOURCE_DIR)
-    if(DEFINED FETCHCONTENT_SOURCE_DIR_PSD_CORE)
+    if(FETCHCONTENT_SOURCE_DIR_PSD_CORE)
         file(REAL_PATH "${FETCHCONTENT_SOURCE_DIR_PSD_CORE}" _expected_source)
     else()
         file(REAL_PATH "${CMAKE_BINARY_DIR}/_deps" _expected_source)
     endif()
     file(REAL_PATH "${_psd_core_source}" _psd_core_source_real)
     string(FIND "${_psd_core_source_real}" "${_expected_source}/" _inside)
-    if(NOT _inside EQUAL 0)
+    if(NOT _psd_core_source_real STREQUAL _expected_source AND
+       NOT _inside EQUAL 0)
         psd_consumer_fail(
             "Fetched target psd-core came from '${_psd_core_source_real}', "
             "outside the expected source location '${_expected_source}'")

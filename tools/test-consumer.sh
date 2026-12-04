@@ -158,6 +158,10 @@ fi
 
 common_flags=(
     "-DCMAKE_BUILD_TYPE=$build_type"
+)
+# These only matter for configures that call find_package(psd-core); passing
+# them to the library's own configure would just be an unused-variable warning.
+find_flags=(
     -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
     -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
 )
@@ -210,7 +214,7 @@ run_mode() {
     echo
     echo "== $label =="
     cmake_run -S "$(native_path "$root/examples/consumer")" -B "$build_native" \
-        "${generator_args[@]}" "${common_flags[@]}" \
+        "${generator_args[@]}" "${common_flags[@]}" "${find_flags[@]}" \
         "-DPSD_CONSUMER_MODE=$mode" \
         "-DCMAKE_PREFIX_PATH=$prefix_path" \
         "$@"
@@ -263,6 +267,14 @@ run_mode "FetchContent from a local git repository ($git_tag, shallow=$git_shall
     "-DPSD_CORE_GIT_TAG=$git_tag" \
     "-DPSD_CORE_GIT_SHALLOW=$git_shallow"
 
+# The offline override an application uses when it cannot reach the network.
+run_mode "FetchContent offline override (FETCHCONTENT_SOURCE_DIR_PSD_CORE)" \
+    fetchcontent "$run_dir/consumer-fetchcontent-override" "" \
+    "-DPSD_CORE_GIT_REPOSITORY=$(native_path "$root")" \
+    "-DPSD_CORE_GIT_TAG=$git_tag" \
+    "-DPSD_CORE_GIT_SHALLOW=$git_shallow" \
+    "-DFETCHCONTENT_SOURCE_DIR_PSD_CORE=$(native_path "$snapshot")"
+
 # ------------------------------------------------- 3. find_package
 echo
 echo "== building an install prefix =="
@@ -287,6 +299,30 @@ docdir=$(find "$install_prefix/share/doc" -mindepth 1 -maxdepth 1 -type d | head
 [[ -n "$docdir" && -f "$docdir/LICENSE" && -f "$docdir/README.md" ]] ||
     fail "LICENSE and README.md were not installed under share/doc"
 pass "install tree has headers, package config, LICENSE, and README"
+
+zip_config="$install_prefix/lib/cmake/psd-core/psd-coreConfig.cmake"
+install_zip_state=$(grep '^PSD_CORE_ZIP_ENABLED:INTERNAL=' \
+    "$install_build/CMakeCache.txt" | cut -d= -f2)
+install_zlib_provider=$(grep '^PSD_CORE_ZLIB_PROVIDER:INTERNAL=' \
+    "$install_build/CMakeCache.txt" | cut -d= -f2)
+if [[ "$install_zip_state" == "ON" ]]; then
+    grep -q -F 'set(PSD_CORE_ZIP_ENABLED ON)' "$zip_config" ||
+        fail "the package config does not match the ZIP-enabled build"
+    if [[ "$install_zlib_provider" == "system" ]]; then
+        grep -q -F 'if("system" STREQUAL "system")' "$zip_config" ||
+            fail "the system-zlib package config does not request zlib"
+    elif grep -q -F 'if("system" STREQUAL "system")' "$zip_config"; then
+        fail "the bundled-zlib package config requests a system zlib"
+    fi
+    pass "ZIP build's package config matches its zlib source ($install_zlib_provider)"
+else
+    grep -q -F 'set(PSD_CORE_ZIP_ENABLED OFF)' "$zip_config" ||
+        fail "the package config does not match the no-zlib build"
+    if grep -q -F 'if("system" STREQUAL "system")' "$zip_config"; then
+        fail "the no-zlib package config requests zlib"
+    fi
+    pass "no-zlib package config (zlib was not available on this machine)"
+fi
 
 # No absolute path back to the source or build tree may leak into the
 # installed package metadata or documentation.
@@ -336,8 +372,10 @@ cmake_run --install "$(native_path "$nozip_install_build")" \
     --prefix "$nozip_prefix_native" --config "$build_type"
 
 nozip_config="$nozip_prefix/lib/cmake/psd-core/psd-coreConfig.cmake"
-if grep -q 'find_dependency(ZLIB)' "$nozip_config"; then
-    fail "the no-zlib package config still requires zlib"
+grep -q -F 'set(PSD_CORE_ZIP_ENABLED OFF)' "$nozip_config" ||
+    fail "the no-zlib package config does not record PSD_CORE_ZIP_ENABLED OFF"
+if grep -q -F 'if("system" STREQUAL "system")' "$nozip_config"; then
+    fail "the no-zlib package config still requests zlib"
 fi
 pass "no-zlib package config has no zlib dependency"
 

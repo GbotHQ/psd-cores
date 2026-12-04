@@ -104,18 +104,19 @@ be justified by the dormant ImGui work:
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(psd-core
+FetchContent_Declare(psd_core
     GIT_REPOSITORY https://example.invalid/psd-cores.git
     GIT_TAG vX.Y.Z            # release tag, not a commit SHA with GIT_SHALLOW
     GIT_SHALLOW TRUE)
 set(PSD_CORE_ENABLE_ZIP OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(psd-core)
+FetchContent_MakeAvailable(psd_core)
 target_link_libraries(animeeffects_core PRIVATE psd-core::psd-core)
 ```
 
-`FETCHCONTENT_SOURCE_DIR_PSD_CORE=/path/to/psd-core` is the offline override
-for both packagers and CI. As with a vendored snapshot, no install prefix and
-no zlib are needed. The trade-off is that a fresh configure needs network
+The dependency is named `psd_core` (underscore) so the offline override is
+`FETCHCONTENT_SOURCE_DIR_PSD_CORE=/path/to/psd-core`; the project, target, and
+package names stay `psd-core`. As with a vendored snapshot, no install prefix
+and no zlib are needed. The trade-off is that a fresh configure needs network
 unless the override is set, which is why the vendored snapshot is the primary
 recommendation for an upstream application.
 

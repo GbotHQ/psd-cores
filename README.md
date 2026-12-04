@@ -44,17 +44,18 @@ If the project prefers to fetch its dependencies:
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(psd-core
+FetchContent_Declare(psd_core
     GIT_REPOSITORY https://example.invalid/psd-cores.git
     GIT_TAG v0.1.0
     GIT_SHALLOW TRUE)
 set(PSD_CORE_ENABLE_ZIP OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(psd-core)
+FetchContent_MakeAvailable(psd_core)
 target_link_libraries(my-app PRIVATE psd-core::psd-core)
 ```
 
-`FETCHCONTENT_SOURCE_DIR_PSD_CORE=/path/to/psd-core` works as the offline
-override for a source checkout. Pin a release tag; do not track `main`.
+The dependency is declared as `psd_core` (underscore) so the offline override
+is `FETCHCONTENT_SOURCE_DIR_PSD_CORE=/path/to/psd-core`; the project, target,
+and package names remain `psd-core`. Pin a release tag; do not track `main`.
 
 ### 3. Installed package (packagers)
 
