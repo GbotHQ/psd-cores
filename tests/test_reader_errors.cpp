@@ -54,6 +54,7 @@ PSD_TEST(malformed_inputs_fail_cleanly) {
          {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
         {"bad_rle.psd",
          {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+#if PSD_CORE_HAS_ZIP
         {"bad_zip_layer_stream.psd",
          {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
         {"short_zip_layer.psd",
@@ -66,6 +67,18 @@ PSD_TEST(malformed_inputs_fail_cleanly) {
          {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
         {"oversized_zip_composite.psd",
          {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}},
+#else
+        // Without zlib the ZIP payload never reaches its validator: the read
+        // stops at the unsupported feature first, for corrupt files too.
+        {"bad_zip_layer_stream.psd", {psd::ErrorCode::UnsupportedFeature}},
+        {"short_zip_layer.psd", {psd::ErrorCode::UnsupportedFeature}},
+        {"oversized_zip_layer.psd", {psd::ErrorCode::UnsupportedFeature}},
+        {"truncated_zip_composite.psd",
+         {psd::ErrorCode::UnsupportedFeature}},
+        {"corrupt_zip_composite.psd", {psd::ErrorCode::UnsupportedFeature}},
+        {"oversized_zip_composite.psd",
+         {psd::ErrorCode::UnsupportedFeature}},
+#endif
     };
     for (const auto& testCase : cases) {
         auto status = requireFailure(ctx, testCase.file);

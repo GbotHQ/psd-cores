@@ -8,8 +8,13 @@
 **Consumers:** Sunder (`~/dev/sunder`), Mica (`~/dev/3d-anime/mica`), AnimeEffects (`~/dev/AnimeEffects`).
 
 This repository is the source of truth for PSD/PSB parsing and writing. Consumer
-projects reference this document and the installed library; they do not embed a
-copy of the parser or a second PSD implementation.
+projects consume it from source (a vendored snapshot with
+`add_subdirectory()`, or `FetchContent` at a pinned tag) or as an installed
+`find_package(psd-core CONFIG)` package; source consumption is the primary,
+CI-tested path. Consumers do not embed a second PSD implementation.
+
+Building psd-core requires a C++20 compiler. zlib is needed only for ZIP
+channel decoding, which is an optional feature (section 1.3).
 
 ## 1. Purpose
 
@@ -38,6 +43,7 @@ and output formats.
 | Merged composite | Read in every mode and depth; one zlib stream or one per plane; written from caller-supplied data |
 | Color mode data | Preserved byte-for-byte. Indexed has a typed color-table accessor; Duotone ink/tone data is opaque and diagnosed as such |
 | Sample-depth conversion | Explicit `WriteOptions::sampleConversion = SampleConversion::Rescale`: 8<->16 and 32->8/16 with documented rounding (section 1.5). No conversion otherwise |
+| Optional ZIP/shared builds | `PSD_CORE_ENABLE_ZIP=OFF` removes zlib; shared builds carry `SOVERSION` (section 1.3) |
 | Layer records | Rects, blend mode, opacity, fill opacity, clipping, flags, IDs (`lyid`), names (`luni`), section dividers, groups |
 | Layer masks | `-2`/`-3` rects/flags; user and real mask flags have semantic accessors; mask parameters preserved as raw bytes |
 | Unknown additional-info/resource blocks | Preserved byte-for-byte with diagnostics where interpretation is skipped |
@@ -163,9 +169,30 @@ Safety and diagnostics:
 - Prediction sums use unsigned arithmetic at the sample width, so wrap-around
   is defined and cannot overflow. The encoder applies the same rule.
 
-The system zlib is linked privately (`find_package(ZLIB)`); the installed
-CMake package calls `find_dependency(ZLIB)`, so consumers of the static
-library link it automatically.
+ZIP decoding uses zlib when it is available. It is an optional feature, not a
+configure-time requirement:
+
+- `PSD_CORE_ENABLE_ZIP=ON` (default) uses the system zlib through
+  `find_package(ZLIB)`. The library links it privately, and the installed CMake
+  package calls `find_dependency(ZLIB)` for consumers of the static library.
+- `PSD_CORE_FETCH_ZLIB=ON` (opt-in) builds a pinned zlib 1.3.1 from source with
+  `Z_PREFIX` when the system has none, so the objects live inside psd-core and
+  cannot collide with another zlib in the process.
+- `PSD_CORE_ENABLE_ZIP=OFF` builds with no zlib dependency at all. Raw and RLE
+  channels, and the whole document structure, still read. Reading a channel,
+  mask, or merged image that is ZIP-compressed then fails with
+  `ErrorCode::UnsupportedFeature` and a message naming the option; it never
+  returns empty channel data as if the decode had succeeded. Structure-only
+  reads (`decodeChannels=false`, `decodeComposite=false`) still succeed.
+
+If zlib is missing and neither option is set, configure warns and disables ZIP
+rather than failing. The resolved state is recorded in the
+`PSD_CORE_ZIP_ENABLED` cache variable and in the installed package config.
+
+ZIP **writing** is implemented for 8/16/32-bit channels and composites when
+the build has zlib. Without zlib a ZIP-selected channel fails with
+`UnsupportedFeature`; the writer never silently changes the requested
+compression. A caller can re-encode by selecting raw or RLE (section 1.2).
 
 Fixtures in `tests/fixtures/` cover 8/16/32-bit PSD and PSB ZIP and
 ZIP-with-prediction layers, a ZIP layer mask, a four-channel merged composite,
@@ -531,17 +558,28 @@ psd-cores/
   src/model/              document/layer/channel types, diagnostics
   src/reader/             header, resources, layer records, channels, composite
   src/writer/             PSD/PSB serialization, block preservation
-  src/codecs/             raw, RLE, ZIP, ZIP-prediction (system zlib)
-  src/compose/            optional flatten/rasterize helpers
-  tests/                  unit, round-trip, corpus, cross-app adapters
+  src/codecs/             raw, RLE, ZIP, ZIP-prediction (optional zlib)
+  tests/                  unit, round-trip, corpus, fuzz regressions
   fuzz/                   reader/writer targets
+  examples/consumer/      clean-consumer proof (source, FetchContent, package)
+  tools/                  fixture generator, validate tool, consumer test
   cmake/                  package config
-  PROJECT.md
+  docs/                   migration and release documentation
+  PROJECT.md README.md CHANGELOG.md
 ```
 
-- Static library by default; no ABI promise across compilers.
-- CMake package config: `find_package(psd-core CONFIG REQUIRED)` and
+- Static library by default; no ABI promise across compilers. A shared build
+  (`BUILD_SHARED_LIBS=ON`) sets `VERSION`/`SOVERSION` (0.1.0 / 0) and is for
+  packagers.
+- Source consumption: `add_subdirectory(third_party/psd-core EXCLUDE_FROM_ALL)`
+  or `FetchContent`, then `psd-core::psd-core`; no install step. Embedded
+  builds default tests/tools/install rules off and never modify the parent's
+  compiler launcher, warning policy, or test tree.
+- Installed package: `find_package(psd-core CONFIG REQUIRED)` and
   `target_link_libraries(app PRIVATE psd-core::psd-core)`.
+- `tools/test-consumer.sh` builds a real consumer through all three paths in a
+  temporary directory with `CMAKE_PREFIX_PATH` empty and no installed
+  psd-core, including no-zlib and shared variants.
 - Public headers are C++20 and have no Qt includes.
 - Reader owns bounds checks; no pointer arithmetic escapes the parser.
 - Writer uses a two-pass or seekable stream for section lengths; PSB lengths are
@@ -584,7 +622,15 @@ Everything is additive except the two behavior changes called out below.
 - New API: `isKnownColorMode`, `colorModeAllowsDepth`, `compositeChannelIds`,
   `Document::indexedColorTable`, `Mask::real*` flag accessors.
 - New development tool: `psd-core-bench` (not installed).
+- Static linking avoids cross-app ABI problems. A shared build is supported for
+  packagers with `SOVERSION` (section 5).
+- The library owns parser/writer/corpus/fuzz/consumer CI. Each app owns its
+  adapter and integration tests against its pinned version.
+- Release note includes migrations and parser behavior changes. The release
+  procedure is `docs/releasing.md`.
 - Security fixes are released as patches; consumers update when they can.
+- ZIP is optional (`PSD_CORE_ENABLE_ZIP`), so a consumer without zlib builds the
+  library with no third-party dependency (section 1.3).
 
 Consumption pattern:
 
@@ -634,7 +680,13 @@ sidecars stay in the app.
   1/8/16/32-bit read and write; layers/groups/masks/IDs; clipping; group blend;
   unknown blocks; raw/RLE/ZIP/ZIP-with-prediction channels; sample-depth
   conversion; malformed/truncated files; oversized dimensions; writer
-  round-trips.
+  round-trips. The same suite runs with `PSD_CORE_ENABLE_ZIP=OFF`, where ZIP
+  fixtures assert `ErrorCode::UnsupportedFeature` instead of decoded samples.
+- Source-consumption acceptance: `tools/test-consumer.sh` builds
+  `examples/consumer` in a temporary directory through a vendored snapshot
+  (`add_subdirectory`), `FetchContent`, and `find_package` against a temporary
+  install prefix, with `CMAKE_PREFIX_PATH` empty and no installed psd-core,
+  plus no-zlib and shared variants. CI runs it on every Release job.
 - Cross-app tests: each adapter imports the same fixture and reports structure;
   the library does not compare app renderings.
 - Black-box comparison with AnimeEffects and Mica on their fixtures validates
@@ -902,7 +954,9 @@ decision before 1.0.
 - Repository, CMake package skeleton, public headers, diagnostics, test harness.
 - License decision and `LICENSE` file (BSD-2-Clause).
 - Corpus generator and fixture manifest.
-- **Exit:** `find_package(psd-core CONFIG)` consumer builds; verified.
+- **Exit:** a consumer builds from an installed package and from source
+  (vendored snapshot and `FetchContent`) with no install step; the source path
+  is the CI-tested default (`tools/test-consumer.sh`).
 
 ### P1 — Reader — **breadth complete**
 
@@ -962,7 +1016,7 @@ decision before 1.0.
 | Corpus license/provenance | Generated/CC0 fixtures; separate corpus repo if needed |
 | `psd_sdk` is insufficient | Use as BSD reference/base; replace internally without changing API |
 | Mica/Sunder/AnimeEffects differ on layer semantics | Adapter tests; shared structural corpus; app-specific policy outside core |
-| System zlib is a new runtime dependency | One widely available library, linked privately; the package config exports `find_dependency(ZLIB)`; the memory budget bounds inflate output |
+| System zlib is a new runtime dependency | Optional (`PSD_CORE_ENABLE_ZIP`); a no-zlib build keeps raw/RLE and fails ZIP reads with `UnsupportedFeature`. When enabled, one widely available library is linked privately; the package config exports `find_dependency(ZLIB)` only for a system-zlib build; the memory budget bounds inflate output. |
 
 ## 12. Open decisions
 

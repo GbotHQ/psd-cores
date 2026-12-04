@@ -23,6 +23,8 @@
 #include <tuple>
 #include <vector>
 
+#if PSD_CORE_HAS_ZIP
+
 namespace {
 
 using SourceKey = std::tuple<std::string, std::string, int>;
@@ -494,3 +496,57 @@ PSD_TEST(zip_respects_decode_options_and_budget) {
     CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::MemoryBudgetExceeded),
              static_cast<int>(failure.status().code));
 }
+
+#else // !PSD_CORE_HAS_ZIP
+
+PSD_TEST(zip_channels_report_unsupported_feature) {
+    // A build without zlib must not silently return undecoded channels for a
+    // ZIP-compressed document: the read fails and the message names the
+    // configure option that would enable ZIP decoding.
+    const char* files[] = {
+        "zip8_rgb.psd",         "zip8_gray.psd",
+        "zip16_rgb.psd",        "zip16_rgb.psb",
+        "zip16_gray.psd",       "zip32_rgb.psd",
+        "zip32_rgb.psb",        "zip8_group.psd",
+        "zip_layer.psd",        "zip_composite.psd",
+        "zip_composite_per_plane.psd",
+        "zip_composite_per_plane_pred.psd",
+    };
+    for (const char* file : files) {
+        auto status = psdtest::requireFailure(ctx, file);
+        REQUIRE(ctx, status.has_value());
+        CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::UnsupportedFeature),
+                 static_cast<int>(status->code));
+        CHECK(ctx, status->message.find("PSD_CORE_ENABLE_ZIP") !=
+                       std::string::npos);
+    }
+}
+
+PSD_TEST(zip_channels_can_still_be_skipped) {
+    // A structure-only read never touches a compressed channel, so a no-zlib
+    // build can still expose the layer tree of a ZIP document.
+    psd::ReadOptions structureOnly;
+    structureOnly.decodeChannels = false;
+    structureOnly.decodeComposite = false;
+    auto document =
+        psdtest::requireDocument(ctx, "zip16_rgb.psd", structureOnly);
+    REQUIRE(ctx, document.has_value());
+    CHECK(ctx, document->layers.size() >= 2U);
+    CHECK(ctx, document->composite == nullptr);
+    for (const auto& layer : document->layers) {
+        for (const auto& channel : layer.channels) {
+            CHECK(ctx, !channel.decoded());
+        }
+    }
+
+    // Skipping only the layer channels is not enough: this document's merged
+    // composite is ZIP too, and it must fail rather than decode as empty.
+    psd::ReadOptions noChannels;
+    noChannels.decodeChannels = false;
+    auto failure = psd::read(psdtest::fixturePath("zip16_rgb.psd"), noChannels);
+    CHECK(ctx, !failure.ok());
+    CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::UnsupportedFeature),
+             static_cast<int>(failure.status().code));
+}
+
+#endif // PSD_CORE_HAS_ZIP
