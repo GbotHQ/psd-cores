@@ -4,3 +4,7 @@ out/
 CMakeUserPresets.json
 *.user
 .DS_Store
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
