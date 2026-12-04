@@ -845,11 +845,11 @@ and no ctest case asserts a timing threshold.
 
 The 0.2.0 campaign rebuilt both targets with ASan/UBSan and ran 60 s per target
 over the fixture corpus plus generated seeds (`-timeout=10 -max_len=262144
--rss_limit_mb=0 -malloc_limit_mb=512`). The copied corpus contained 762 reader
-and 814 writer files after the previous run's added units:
+-rss_limit_mb=0 -malloc_limit_mb=512`). The copied corpus contained 1,108
+reader and 1,164 writer files after earlier runs' added units:
 
-- reader: 87,589 executed units, peak RSS 173 MiB, 0 artifacts.
-- writer: 113,806 executed units, peak RSS 338 MiB, 0 artifacts.
+- reader: 94,497 executed units, peak RSS 218 MiB, 0 artifacts.
+- writer: 134,171 executed units, peak RSS 407 MiB, 0 artifacts.
 
 No crashes, hangs, sanitizer reports, or OOM. Because every mode fixture is
 copied into the corpus, the campaign also exercises the new paths: a parsed
