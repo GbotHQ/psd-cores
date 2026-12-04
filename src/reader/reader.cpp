@@ -1368,7 +1368,11 @@ void reportColorModeData(Document& document, std::uint64_t offset) {
             offset);
         return;
     }
-    if (size != 0U) {
+    if (size != 0U && mode != ColorMode::RGB && mode != ColorMode::Grayscale) {
+        // RGB and grayscale keep their pre-0.2.0 behavior: a 32-bit document's
+        // "hdrt" block, for example, is preserved silently (the depth itself
+        // is already reported). The modes added in 0.2.0 explain their color
+        // mode data because a caller cannot otherwise know it is opaque.
         document.diagnostics.add(
             Severity::Info, DiagnosticCode::UnsupportedColorMode,
             "color mode data of " + std::to_string(size) +
