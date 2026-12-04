@@ -97,11 +97,15 @@ prediction is applied per row over the plane rows, which is identical for the
 single-stream framing. A caller can round-trip a ZIP fixture without touching
 its compression.
 
-The writer round-trip suite reads every supported fixture (`gray8_1x1`,
-`gray8_rle`, `rgb8_raw`, `rgb8_rle` PSD/PSB, `gray16_raw.psb`, `rgb16_rle`,
-`rgb16_lr16`, `rgba8_rle`, `resources`, the CMYK/Lab/Indexed fixtures, and the
-AnimeEffects corpus fixtures) and compares headers, layer trees,
-IDs/names/groups/masks, decoded channel bytes, resources, and the composite.
+The writer round-trip suite reads `gray8_1x1`, `gray8_rle`, `rgb8_raw`,
+`rgb8_rle` PSD/PSB, `gray16_raw.psb`, `rgb16_rle`, `rgb16_lr16`, `rgba8_rle`,
+`resources`, `cmyk8_raw`, `cmyk8_rle`, `cmyk8_zip`, `cmyk16_zip`, `lab8_rle`,
+`indexed8_rle`, and the AnimeEffects corpus fixtures, then compares headers,
+layer trees, IDs/names/groups/masks, decoded channel bytes, resources, and the
+composite. The remaining modes (Bitmap, Duotone, Multichannel, 32-bit Lab) are
+covered byte-exactly by `tests/test_writer_breadth.cpp` instead, because their
+read side intentionally emits an informational diagnostic that the
+"no diagnostics" round-trip fixture loop asserts against.
 Unsupportable fixtures are asserted to fail with an explicit code and no output
 bytes. `tests/test_writer_breadth.cpp` adds byte-exact 32-bit, CMYK/Lab,
 Indexed/Duotone/Multichannel/Bitmap, ZIP, and depth-conversion round-trips.
