@@ -46,7 +46,7 @@ If the project prefers to fetch its dependencies:
 include(FetchContent)
 FetchContent_Declare(psd_core
     GIT_REPOSITORY https://example.invalid/psd-cores.git
-    GIT_TAG v0.1.0
+    GIT_TAG v0.2.0
     GIT_SHALLOW TRUE)
 set(PSD_CORE_ENABLE_ZIP OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(psd_core)
@@ -66,7 +66,7 @@ cmake --install build
 ```
 
 ```cmake
-find_package(psd-core 0.1 CONFIG REQUIRED)
+find_package(psd-core 0.2 CONFIG REQUIRED)
 target_link_libraries(my-app PRIVATE psd-core::psd-core)
 ```
 
@@ -87,7 +87,7 @@ README go to `${CMAKE_INSTALL_DOCDIR}`.
 | `PSD_CORE_ENABLE_ZIP` | ON | Decode ZIP and ZIP-with-prediction channels (needs zlib) |
 | `PSD_CORE_FETCH_ZLIB` | OFF | Build a pinned zlib when the system has none |
 
-`BUILD_SHARED_LIBS=ON` builds `libpsd-core` with `VERSION`/`SOVERSION` (0.1.0 /
+`BUILD_SHARED_LIBS=ON` builds `libpsd-core` with `VERSION`/`SOVERSION` (0.2.0 /
 0). Static is the default; it is the recommended shape for application
 embedding.
 

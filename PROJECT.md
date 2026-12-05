@@ -569,7 +569,7 @@ psd-cores/
 ```
 
 - Static library by default; no ABI promise across compilers. A shared build
-  (`BUILD_SHARED_LIBS=ON`) sets `VERSION`/`SOVERSION` (0.1.0 / 0) and is for
+  (`BUILD_SHARED_LIBS=ON`) sets `VERSION`/`SOVERSION` (0.2.0 / 0) and is for
   packagers.
 - Source consumption: `add_subdirectory(third_party/psd-core EXCLUDE_FROM_ALL)`
   or `FetchContent`, then `psd-core::psd-core`; no install step. Embedded

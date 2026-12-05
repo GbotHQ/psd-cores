@@ -16,7 +16,7 @@ API is still allowed to move:
 
 `0.x` releases use `SameMinorVersion` compatibility in
 `psd-coreConfigVersion.cmake`: a consumer requesting `0.2` will not accept
-`0.1`, because minor releases may break the API. Applications pin an exact tag
+`0.2`, because minor releases may break the API. Applications pin an exact tag
 or commit; they do not track `main`.
 
 The version exists in exactly two places, and the test suite enforces that they

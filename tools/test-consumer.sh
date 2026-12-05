@@ -402,8 +402,8 @@ if [[ $run_shared -eq 1 ]]; then
 
     case "$(uname -s)" in
         Linux)
-            [[ -f "$shared_prefix/lib/libpsd-core.so.0.1.0" ]] ||
-                fail "shared install is missing libpsd-core.so.0.1.0"
+            [[ -f "$shared_prefix/lib/libpsd-core.so.0.2.0" ]] ||
+                fail "shared install is missing libpsd-core.so.0.2.0"
             [[ -L "$shared_prefix/lib/libpsd-core.so.0" ]] ||
                 fail "shared install is missing the SOVERSION symlink libpsd-core.so.0"
             [[ -L "$shared_prefix/lib/libpsd-core.so" ]] ||
@@ -412,8 +412,8 @@ if [[ $run_shared -eq 1 ]]; then
             runtime_env=(LD_LIBRARY_PATH="$runtime_dir")
             ;;
         Darwin)
-            [[ -f "$shared_prefix/lib/libpsd-core.0.1.0.dylib" ]] ||
-                fail "shared install is missing libpsd-core.0.1.0.dylib"
+            [[ -f "$shared_prefix/lib/libpsd-core.0.2.0.dylib" ]] ||
+                fail "shared install is missing libpsd-core.0.2.0.dylib"
             [[ -L "$shared_prefix/lib/libpsd-core.0.dylib" ]] ||
                 fail "shared install is missing the SOVERSION symlink libpsd-core.0.dylib"
             runtime_dir="$shared_prefix/lib"

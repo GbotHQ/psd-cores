@@ -18,7 +18,7 @@ set(PSD_CONSUMER_MODE "snapshot" CACHE STRING
     "How to obtain psd-core: snapshot, fetchcontent, or find_package")
 set_property(CACHE PSD_CONSUMER_MODE PROPERTY STRINGS
     snapshot fetchcontent find_package)
-set(PSD_CONSUMER_REQUIRED_VERSION "0.1" CACHE STRING
+set(PSD_CONSUMER_REQUIRED_VERSION "0.2" CACHE STRING
     "find_package version to request")
 
 function(psd_consumer_fail message)

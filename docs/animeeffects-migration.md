@@ -127,7 +127,7 @@ For distributions that package psd-core:
 ```cmake
 option(ANIMEEFFECTS_USE_SYSTEM_PSD_CORE "Use an installed psd-core" OFF)
 if(ANIMEEFFECTS_USE_SYSTEM_PSD_CORE)
-    find_package(psd-core 0.1 CONFIG REQUIRED)
+    find_package(psd-core 0.2 CONFIG REQUIRED)
 else()
     add_subdirectory(src/deps/psd-core EXCLUDE_FROM_ALL)
 endif()
