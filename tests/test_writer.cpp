@@ -76,8 +76,7 @@ TEST_CASE("writer_grayscale_8bit_raw", "[unit]") {
     psd::WriteOptions options;
     options.version = 1;
     options.depth = 0;
-    const psd::Document readBack = writeThenRead(document, options);
-    const auto& doc = readBack;
+    const psd::Document doc = writeThenRead(document, options);
     CHECK(doc.header.depth == 8);
     CHECK(doc.header.width == 3U);
     CHECK(doc.header.height == 2U);
@@ -175,13 +174,12 @@ TEST_CASE("writer_rgb8_psb_rle_nested_group", "[unit]") {
     options.version = 2;
     options.depth = 0;
     std::string encoded;
-    const psd::Document readBack = writeThenRead(document, options, &encoded);
+    const psd::Document doc = writeThenRead(document, options, &encoded);
     CHECK(encoded.size() > 4U);
     CHECK(encoded.compare(0, 4, "8BPS") == 0);
     CHECK(static_cast<unsigned char>(encoded[4]) == 0U);
     CHECK(static_cast<unsigned char>(encoded[5]) == 2U);
 
-    const auto& doc = readBack;
     CHECK(doc.header.version == 2);
     CHECK(doc.header.isPsb());
     CHECK(doc.header.depth == 8);
