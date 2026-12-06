@@ -15,6 +15,7 @@
 #include "psd/psd.h"
 
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
@@ -161,12 +162,20 @@ void checkFixtureAgainstSources(const std::string& file,
 TEST_CASE("color_mode_fixtures_match_source_samples", "[parity]") {
     const SourceTable table = loadModeSources();
     REQUIRE(table.size() >= 60U);
-    // One generated run per fixture, so a mismatch names the file.
-    const std::string file = GENERATE(
-        as<std::string>{}, "cmyk8_raw.psd", "cmyk8_rle.psd", "cmyk8_zip.psd",
-        "cmyk16_zip.psd", "lab8_rle.psd", "lab32_raw.psd", "indexed8_rle.psd",
-        "duotone8_raw.psd", "multichannel8_raw.psd", "multichannel16_rle.psd",
-        "bitmap1_raw.psd", "bitmap1_rle.psd");
+    // One generated run per fixture, so a mismatch names the file. A build
+    // without zlib cannot read the ZIP fixtures at all; their read failure is
+    // zip_channels_report_unsupported_feature, not a sample comparison.
+    std::vector<std::string> fixtures = {
+        "cmyk8_raw.psd",        "cmyk8_rle.psd",
+        "lab8_rle.psd",         "lab32_raw.psd",
+        "indexed8_rle.psd",     "duotone8_raw.psd",
+        "multichannel8_raw.psd", "multichannel16_rle.psd",
+        "bitmap1_raw.psd",      "bitmap1_rle.psd"};
+#if PSD_CORE_HAS_ZIP
+    fixtures.emplace_back("cmyk8_zip.psd");
+    fixtures.emplace_back("cmyk16_zip.psd");
+#endif
+    const std::string file = GENERATE_REF(from_range(fixtures));
     INFO("fixture: " << file);
     checkFixtureAgainstSources(file, table);
 }

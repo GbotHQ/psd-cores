@@ -6,6 +6,8 @@
 #include "psd/psd.h"
 #include "writer_support.h"
 
+#include <catch2/matchers/catch_matchers_string.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -18,6 +20,7 @@
 #include <sstream>
 #include <streambuf>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -891,3 +894,81 @@ TEST_CASE("writer_reports_invalid_utf8_name", "[unit]") {
     REQUIRE(readBack.layers.size() == 1U);
     CHECK(!readBack.layers[0].name.empty());
 }
+
+#if !PSD_CORE_HAS_ZIP
+TEST_CASE("writer_refuses_zip_channels_without_zlib", "[unit]") {
+    // PSD_CORE_ENABLE_ZIP=OFF removes zlib, so the writer cannot deflate a
+    // ZIP channel. It must refuse the request rather than store the samples
+    // under a compression the file does not use (a different document) or
+    // silently pick another one; raw and RLE still write, which is what a
+    // no-zlib build is for. The read side of the same option is
+    // zip_channels_report_unsupported_feature.
+    psd::Document document = grayDocument(2, 1, 8);
+    psd::Layer layer;
+    layer.psdId = 1;
+    layer.name = "Zip asked for";
+    layer.rect = psd::Rect{0, 0, 1, 2};
+    layer.kind = psd::LayerKind::Pixel;
+    layer.channels.push_back(makeChannel(0, 2, 1, 8, bytesOf({1, 2})));
+    document.layers.push_back(layer);
+    document.composite =
+        makeComposite(document.header, 0, {0}, {bytesOf({3, 4})});
+    psd::WriteOptions options;
+
+    const auto expectRefusal = [](const psd::Document& document,
+                                  const psd::WriteOptions& options,
+                                  std::string_view what) {
+        INFO(what);
+        const WriteOutcome outcome = runWrite(document, options);
+        CHECK(!outcome.ok);
+        CHECK(static_cast<int>(psd::ErrorCode::UnsupportedFeature) ==
+              static_cast<int>(outcome.code));
+        CHECK_THAT(outcome.message,
+                   Catch::Matchers::ContainsSubstring("PSD_CORE_ENABLE_ZIP"));
+        CHECK(outcome.bytes.empty());
+    };
+
+    for (const std::uint16_t compression : {2, 3}) {
+        psd::Document zipLayer = document;
+        zipLayer.layers[0].channels[0].compression = compression;
+        expectRefusal(zipLayer, options,
+                      "layer channel compression " +
+                          std::to_string(compression) +
+                          " cannot be written without zlib");
+
+        psd::Document zipComposite = document;
+        auto image = mutableComposite(zipComposite);
+        image->compression = compression;
+        image->channels[0].compression = compression;
+        zipComposite.composite = image;
+        expectRefusal(zipComposite, options,
+                      "merged image compression " +
+                          std::to_string(compression) +
+                          " cannot be written without zlib");
+    }
+
+    // The same document writes as raw and RLE and reads back unchanged, so
+    // "no ZIP" means "uncompressed output", not "the writer is broken".
+    for (const std::uint16_t compression : {0, 1}) {
+        INFO("writable compression: " << compression);
+        psd::Document plain = document;
+        plain.layers[0].channels[0].compression = compression;
+        auto image = mutableComposite(plain);
+        image->compression = compression;
+        image->channels[0].compression = compression;
+        plain.composite = image;
+
+        const psd::Document back = writeThenRead(plain, options);
+        REQUIRE(!back.layers.empty());
+        const psd::Channel* channel = findChannel(back.layers[0].channels, 0);
+        REQUIRE((channel != nullptr && channel->decoded()));
+        CHECK(channel->compression == compression);
+        CHECK_BYTES_EQ(channel->data->bytes, bytesOf({1, 2}));
+        REQUIRE(back.composite != nullptr);
+        CHECK(back.composite->compression == compression);
+        REQUIRE(back.composite->channels.size() == 1U);
+        CHECK_BYTES_EQ(back.composite->channels[0].data->bytes,
+                       bytesOf({3, 4}));
+    }
+}
+#endif
