@@ -61,7 +61,13 @@ TEST_CASE("writer_32bit_roundtrip_all_compressions", "[unit]") {
     doc.layers.push_back(layer);
     doc.composite = makeComposite(doc.header, 0, {0}, {samples});
 
+    // A no-zlib build writes raw and RLE only; the ZIP codes are refused by
+    // writer_refuses_zip_channels_without_zlib, not silently downgraded.
+#if PSD_CORE_HAS_ZIP
     const std::uint16_t compression = GENERATE(0, 1, 2, 3);
+#else
+    const std::uint16_t compression = GENERATE(0, 1);
+#endif
     INFO("compression: " << compression);
 
     psd::Document compressed = doc;
@@ -105,12 +111,13 @@ TEST_CASE("writer_32bit_psb_uses_lr32", "[unit]") {
     Bytes plane;
     for (std::int16_t id = 0; id < 3; ++id) {
         const Bytes samples = beFloat({0.125F + id, 0.25F + id});
-        layer.channels.push_back(makeChannel(id, 2, 1, 32, samples, 3));
+        layer.channels.push_back(
+            makeChannel(id, 2, 1, 32, samples, kLosslessWriteCompression));
         plane.insert(plane.end(), samples.begin(), samples.end());
     }
     doc.layers.push_back(layer);
     doc.composite = makeComposite(
-        doc.header, 3, {0, 1, 2},
+        doc.header, kLosslessWriteCompression, {0, 1, 2},
         {beFloat({0.5F, 0.5F}), beFloat({0.25F, 0.25F}),
          beFloat({0.125F, 0.125F})});
 
@@ -124,7 +131,7 @@ TEST_CASE("writer_32bit_psb_uses_lr32", "[unit]") {
     REQUIRE(!readBack.layers.empty());
     const auto* red = findChannel(readBack.layers[0].channels, 0);
     REQUIRE((red != nullptr && red->decoded()));
-    CHECK(red->compression == 3);
+    CHECK(red->compression == kLosslessWriteCompression);
     CHECK(red->data->sampleFloat(0, 0) == 0.125F);
 }
 
@@ -177,7 +184,8 @@ TEST_CASE("writer_cmyk_and_lab_roundtrip", "[unit]") {
             makeChannel(id, 2, 1, 16, be16({1000 + id, 60000 - id}), 1));
     }
     lab.layers.push_back(lightness);
-    lab.composite = makeComposite(lab.header, 2, {0, 1, 2},
+    lab.composite = makeComposite(lab.header, kLosslessWriteCompression,
+                                  {0, 1, 2},
                                   {be16({100, 200}), be16({300, 400}),
                                    be16({500, 600})});
     const psd::Document labBack = writeThenRead(lab, options);
@@ -189,8 +197,9 @@ TEST_CASE("writer_cmyk_and_lab_roundtrip", "[unit]") {
     CHECK(a->data->sample16(0, 0) == 1001);
     CHECK(a->data->sample16(1, 0) == 59999);
 
-    // A 32-bit Lab document with ZIP prediction proves the mode-agnostic
-    // sample codec and the 32-bit layer path together.
+    // A 32-bit Lab document with the narrowest codec this build has (ZIP
+    // prediction when zlib is compiled in) proves the mode-agnostic sample
+    // codec and the 32-bit layer path together.
     psd::Document lab32 = document(psd::ColorMode::Lab, 3, 32, 2, 1);
     psd::Layer floatLayer;
     floatLayer.psdId = 23;
@@ -199,11 +208,12 @@ TEST_CASE("writer_cmyk_and_lab_roundtrip", "[unit]") {
     floatLayer.kind = psd::LayerKind::Pixel;
     for (std::int16_t id = 0; id < 3; ++id) {
         floatLayer.channels.push_back(makeChannel(
-            id, 2, 1, 32, beFloat({0.25F * id, 0.5F + 0.25F * id}), 3));
+            id, 2, 1, 32, beFloat({0.25F * id, 0.5F + 0.25F * id}),
+            kLosslessWriteCompression));
     }
     lab32.layers.push_back(floatLayer);
     lab32.composite = makeComposite(
-        lab32.header, 3, {0, 1, 2},
+        lab32.header, kLosslessWriteCompression, {0, 1, 2},
         {beFloat({0.125F, 0.875F}), beFloat({0.25F, 0.75F}),
          beFloat({0.5F, 0.5F})});
     const psd::Document lab32Back = writeThenRead(lab32, options);
@@ -212,7 +222,7 @@ TEST_CASE("writer_cmyk_and_lab_roundtrip", "[unit]") {
               psd::DiagnosticCode::UnsupportedBitDepth) == 1U);
     const auto* lab32Layer = findChannel(lab32Back.layers[0].channels, 2);
     REQUIRE((lab32Layer != nullptr && lab32Layer->decoded()));
-    CHECK(lab32Layer->compression == 3);
+    CHECK(lab32Layer->compression == kLosslessWriteCompression);
     CHECK(lab32Layer->data->sampleFloat(1, 0) == 1.0F);
     const auto* lab32Composite = findComposite(lab32Back, 1);
     REQUIRE((lab32Composite != nullptr && lab32Composite->decoded()));
@@ -498,6 +508,7 @@ TEST_CASE("writer_depth_conversion_must_be_requested_and_defined", "[unit]") {
 }
 
 TEST_CASE("writer_reencodes_zip_fixtures_without_loss", "[unit]") {
+#if PSD_CORE_HAS_ZIP
     const std::string file =
         GENERATE(as<std::string>{}, "zip8_rgb.psd", "zip16_rgb.psd",
                  "zip32_rgb.psd", "zip8_gray.psd", "zip16_gray.psd");
@@ -554,6 +565,11 @@ TEST_CASE("writer_reencodes_zip_fixtures_without_loss", "[unit]") {
             }
         }
     }
+#else
+    // Without zlib the fixtures do not decode, so there are no ZIP channels to
+    // re-encode; zip_channels_report_unsupported_feature asserts that failure.
+    SUCCEED("no zlib: no decoded ZIP channels to re-encode");
+#endif
 }
 
 TEST_CASE("writer_converted_depth_rescales_every_channel", "[unit]") {

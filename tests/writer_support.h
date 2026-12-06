@@ -27,6 +27,19 @@ namespace psdtest {
 
 using Bytes = std::vector<std::byte>;
 
+/// A compression a case can ask the writer for when the test is about
+/// something else (32-bit layer records, a Lab float document). ZIP with
+/// prediction is the narrowest codec, so it flushes out a bad sample path. A
+/// PSD_CORE_ENABLE_ZIP=OFF build has no deflate and the writer refuses
+/// compression 2 and 3 (writer_refuses_zip_channels_without_zlib), so such a
+/// build uses RLE instead of losing the case.
+inline constexpr std::uint16_t kLosslessWriteCompression =
+#if PSD_CORE_HAS_ZIP
+    3;
+#else
+    1;
+#endif
+
 [[nodiscard]] inline Bytes bytesOf(std::initializer_list<int> values) {
     Bytes result;
     result.reserve(values.size());

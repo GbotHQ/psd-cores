@@ -350,14 +350,20 @@ void markChannelsAsRle(std::vector<psd::Layer>& layers) {
 TEST_CASE("writer_roundtrips_supported_fixtures", "[unit]") {
     // One generated run per fixture, so a regression names the file. The only
     // PSB fixtures in this list are the two .psb files, so the written version
-    // follows the extension.
-    const std::string name = GENERATE(
-        as<std::string>{}, "gray8_1x1.psd", "gray8_rle.psd", "rgb8_raw.psd",
-        "rgb8_rle.psd", "rgb8_rle.psb", "gray16_raw.psb", "rgb16_rle.psd",
-        "rgb16_lr16.psd", "rgba8_rle.psd", "resources.psd", "cmyk8_raw.psd",
-        "cmyk8_rle.psd", "cmyk8_zip.psd", "cmyk16_zip.psd", "lab8_rle.psd",
-        "indexed8_rle.psd", "ae_flattened_rgb8_raw.psd",
-        "ae_flattened_rgb8_rle.psd", "ae_masked_rgb8_rle.psd");
+    // follows the extension. The ZIP fixtures are read-then-re-written at their
+    // stored compression, so a build without zlib cannot read them at all and
+    // leaves them out (writer_fixture_matrix records that failure).
+    std::vector<std::string> fixtures = {
+        "gray8_1x1.psd", "gray8_rle.psd", "rgb8_raw.psd", "rgb8_rle.psd",
+        "rgb8_rle.psb", "gray16_raw.psb", "rgb16_rle.psd", "rgb16_lr16.psd",
+        "rgba8_rle.psd", "resources.psd", "cmyk8_raw.psd", "cmyk8_rle.psd",
+        "lab8_rle.psd", "indexed8_rle.psd", "ae_flattened_rgb8_raw.psd",
+        "ae_flattened_rgb8_rle.psd", "ae_masked_rgb8_rle.psd"};
+#if PSD_CORE_HAS_ZIP
+    fixtures.emplace_back("cmyk8_zip.psd");
+    fixtures.emplace_back("cmyk16_zip.psd");
+#endif
+    const std::string name = GENERATE_REF(from_range(fixtures));
     INFO("fixture: " << name);
 
     const psd::Document input = requireDocument(name);
@@ -512,11 +518,10 @@ std::vector<FixtureRow> fixtureRows() {
         {"multichannel16_rle.psd", true, true, psd::ErrorCode::None},
         {"bitmap1_raw.psd", true, true, psd::ErrorCode::None},
         {"bitmap1_rle.psd", true, true, psd::ErrorCode::None},
-#if PSD_CORE_HAS_ZIP
+        // 1-bit ZIP is rejected on its depth before any zlib is needed, so the
+        // document reads (undecoded, with a diagnostic) and the write fails for
+        // the same reason with or without ZIP support.
         {"bitmap1_zip.psd", true, false, psd::ErrorCode::UnsupportedFeature},
-#else
-        {"bitmap1_zip.psd", false, false, psd::ErrorCode::None},
-#endif
         {"ae_masked_rgb8_rle.psd", true, true, psd::ErrorCode::None},
         {"bad_depth.psd", false, false, psd::ErrorCode::None},
         {"bad_resource_length.psd", false, false, psd::ErrorCode::None},

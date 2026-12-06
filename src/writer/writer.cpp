@@ -2,7 +2,9 @@
 #include "psd/writer.h"
 
 #include "codecs/channel_codec.h"
+#if PSD_CORE_HAS_ZIP
 #include "codecs/zip_codec.h"
+#endif
 #include "model/text.h"
 #include "reader/byte_reader.h"
 
@@ -596,6 +598,27 @@ prepareSamples(const Channel& channel, const Dimensions& expected,
                           data.depth, settings.depth);
 }
 
+#if !PSD_CORE_HAS_ZIP
+/// ZIP channel encoding is deflate, so it needs the zlib that
+/// PSD_CORE_ENABLE_ZIP=OFF removes. Refuse the request rather than store the
+/// samples raw: the model declares the compression, and a file that disagrees
+/// with the model would be a different document. Raw and RLE still write, so a
+/// no-zlib build can produce and re-read a complete document.
+[[noreturn]] void failZipWriteNotBuilt(std::uint16_t compression,
+                                       std::string_view scope,
+                                       const std::string& layerPath) {
+    fail(ErrorCode::UnsupportedFeature,
+         std::string(scope) + " uses " +
+             compressionName(static_cast<Compression>(compression)) +
+             " compression, but this psd-core build cannot write ZIP: it was "
+             "built with PSD_CORE_ENABLE_ZIP=OFF (or zlib was unavailable). "
+             "Select raw or RLE compression for it, or configure with "
+             "-DPSD_CORE_ENABLE_ZIP=ON and zlib installed (or "
+             "-DPSD_CORE_FETCH_ZLIB=ON)" +
+             (layerPath.empty() ? std::string() : " in " + layerPath));
+}
+#endif
+
 [[nodiscard]] PreparedChannel
 prepareChannel(const Channel& channel, const Dimensions& expected,
                const Settings& settings, std::string_view compressionScope,
@@ -627,9 +650,18 @@ prepareChannel(const Channel& channel, const Dimensions& expected,
         stored.raw(rle.counts);
         stored.raw(rle.rows);
     } else {
+#if PSD_CORE_HAS_ZIP
         stored.raw(detail::encodeZipChannel(
             std::span<const std::byte>(samples), width, height,
             settings.depth, channel.compression == 3U, 0));
+#else
+        // channelCompressionSupported() admits only 0-3, so this is a ZIP
+        // channel in a build that has no deflate.
+        failZipWriteNotBuilt(channel.compression,
+                             std::string(compressionScope) + " channel " +
+                                 std::to_string(channel.id),
+                             layerPath);
+#endif
     }
     if (!settings.isPsb) {
         requireU32(stored.size(), "layer channel");
@@ -1440,6 +1472,7 @@ void writeComposite(ByteWriter& out, const Document& document,
         return;
     }
 
+#if PSD_CORE_HAS_ZIP
     // One zlib stream covering every plane: the framing psd-tools writes and
     // the reader prefers. Prediction runs over height * channels rows, and
     // because each plane starts on a row boundary that is identical to
@@ -1457,6 +1490,11 @@ void writeComposite(ByteWriter& out, const Document& document,
             settings.depth, 0);
     }
     out.raw(detail::encodeZlibStream(stream, 0, "merged composite ZIP data"));
+#else
+    // channelCompressionSupported() rejects codes above 3, so the merged image
+    // is asking for ZIP in a build that has no deflate.
+    failZipWriteNotBuilt(compression, "the merged image", {});
+#endif
 }
 
 [[nodiscard]] Settings validateDocument(const Document& document,

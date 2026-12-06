@@ -76,7 +76,11 @@ struct WriteOptions {
 /// (`Raw`, `RLE`, `Zip`, or `ZipPrediction`); a 1-bit channel accepts raw and
 /// RLE only. The merged image uses ImageData::compression. ZIP output uses one
 /// zlib stream for the merged composite and one per layer channel, which is a
-/// framing the reader accepts.
+/// framing the reader accepts. A build configured with
+/// `PSD_CORE_ENABLE_ZIP=OFF` has no deflate: a `Zip` or `ZipPrediction` request
+/// then fails with ErrorCode::UnsupportedFeature and a message naming the
+/// option, and the writer never substitutes another compression for it. Raw
+/// and RLE channels write normally in that build.
 ///
 /// A model with group nesting deeper than kMaxLayerDepth is rejected with
 /// ErrorCode::UnsupportedFeature; flatten the tree first.

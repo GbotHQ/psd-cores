@@ -102,11 +102,14 @@ ZIP (deflate) channel decoding is the only third-party dependency. In order:
    C language for the zlib sources; everything else about the build is
    unchanged.
 3. With `PSD_CORE_ENABLE_ZIP=OFF`, psd-core has no zlib dependency at all.
-   Raw and RLE channels (and all PSD structure) read normally; reading a
-   document whose channel, mask, or merged image uses ZIP fails with
+   Raw and RLE channels (and all PSD structure) read and write normally;
+   reading a document whose channel, mask, or merged image uses ZIP fails with
    `ErrorCode::UnsupportedFeature` and a message naming the option. It never
    returns empty channel data as if the decode had succeeded. Structure-only
    reads (`ReadOptions::decodeChannels` and `decodeComposite` off) still work.
+   Writing is symmetric: a channel or merged image declared `Zip` or
+   `ZipPrediction` fails with `UnsupportedFeature` naming the option instead of
+   being stored under a compression the caller did not ask for.
 
 If zlib is missing and neither `PSD_CORE_FETCH_ZLIB=ON` nor
 `PSD_CORE_ENABLE_ZIP=OFF` is given, configure prints a warning and builds with
@@ -149,7 +152,10 @@ ctest --test-dir build --output-on-failure
 
 The suite is offline and uses the generated fixtures in `tests/fixtures/`.
 `PSD_CORE_ENABLE_ZIP=OFF` builds the same suite with the ZIP-specific cases
-switched to the unsupported-feature assertions.
+switched to the unsupported-feature assertions. That configuration is a gate,
+not an afterthought: `tools/test-nozip.sh` configures, builds, links and runs
+it, and fails unless the ZIP-off cases are the ones that ran (the writer once
+compiled without zlib but did not link).
 
 Consumer proof: `tools/test-consumer.sh` builds `examples/consumer` in a
 temporary directory as a vendored snapshot (`add_subdirectory`), through

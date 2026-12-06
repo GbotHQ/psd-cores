@@ -48,11 +48,19 @@ dirty tree: the consumer test builds committed content via `git archive` and
    ```
 
 3. **Full suite, no zlib** (the configuration an application without zlib
-   uses):
+   uses). `tools/test-nozip.sh` is the gate: it configures, builds, links and
+   runs the suite, and fails unless the ZIP-off cases are the ones that ran
+   (the writer once compiled without zlib but did not link).
+
+   ```sh
+   tools/test-nozip.sh --release --build-dir build-nozip
+   ```
+
+   Equivalent by hand, which the script also checks:
 
    ```sh
    cmake -S . -B build-nozip -G Ninja -DCMAKE_BUILD_TYPE=Release \
-       -DPSD_CORE_ENABLE_ZIP=OFF -DCMAKE_DISABLE_FIND_PACKAGE_ZLIB=ON
+       -DPSD_CORE_ENABLE_ZIP=OFF
    cmake --build build-nozip --parallel 4
    ctest --test-dir build-nozip --output-on-failure
    ```
