@@ -113,6 +113,32 @@ If zlib is missing and neither `PSD_CORE_FETCH_ZLIB=ON` nor
 ZIP disabled rather than failing. The resolved state is available to consumers
 as `PSD_CORE_ZIP_ENABLED` (and in the installed package config).
 
+## Lazy channel decode
+
+Eager decoding is still the default, but a large layered document can be read
+structure-first and decoded one channel at a time:
+
+```cpp
+psd::ReadOptions options;
+options.lazyChannels = true;
+auto reader = psd::Reader::open("large.psd", options);
+if (!reader.ok()) { /* handle status */ }
+const psd::Document& document = reader.value().document();
+auto red = reader.value().decodeChannel(document.layers[0].channels[0]);
+auto layer = reader.value().decodeLayer(document.layers[0]);
+auto composite0 = reader.value().decodeCompositeChannel(0);
+```
+
+The reader owns a snapshot of the source bytes; a returned
+`std::shared_ptr<const ChannelData>` owns its plane and stays valid after the
+reader is destroyed. Each decode call has its own memory budget (the reader's
+`memoryBudget` unless overridden), and an over-budget plane fails with
+`ErrorCode::MemoryBudgetExceeded` instead of returning partial data. Residency
+is whatever the caller keeps. `psd::decodeChannel(bytes, channel)` is the same
+entry point without the owning reader for layer, mask, and group channels.
+The design, per-codec bounds, and measurements are in `PROJECT.md` section 1.7
+and section 8.7.
+
 ## Building and testing
 
 ```sh

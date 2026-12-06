@@ -9,6 +9,19 @@ All notable changes to psd-core are recorded here. The format follows
 
 ### Added
 
+- Lazy channel decode. `ReadOptions::lazyChannels` records every channel's
+  payload span (`Channel::dataOffset`, `Channel::width`, `Channel::height`)
+  without decoding pixels. `psd::decodeChannel()` decodes one layer, mask, or
+  group-section channel from the source bytes; `psd::Reader` owns a source
+  snapshot and decodes layer channels, whole layers, and merged-image planes on
+  demand. Each call is charged its own `memoryBudget` and fails with
+  `MemoryBudgetExceeded` rather than returning partial data. Decoded bytes are
+  identical to the eager path, the default read behaviour is unchanged, and
+  `decodeChannels`/`decodeComposite` keep their meaning. See `PROJECT.md`
+  section 1.7.
+- `psd-core-bench --lazy` runs the structure-read-plus-on-demand-decode
+  workload, and `--make-synthetic` writes a large generated document so eager
+  and lazy peak RSS are comparable without vendoring a large fixture.
 - Source consumption is a first-class, tested deployment path: a vendored
   source snapshot with `add_subdirectory()` or `FetchContent` from a pinned tag
   builds `psd-core::psd-core` with no install step, no prefix, and no package

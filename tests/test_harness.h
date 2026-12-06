@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstddef>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -35,6 +36,33 @@ public:
         std::ostringstream output;
         output << "    " << file << ":" << line << ": " << message << "\n";
         messages_ += output.str();
+    }
+
+    /// Compare two byte buffers and report the first difference with its
+    /// offset. Used by the eager-vs-lazy channel equivalence tests, where a
+    /// size-only check would hide a shifted row.
+    void checkBytes(std::span<const std::byte> actual,
+                    std::span<const std::byte> expected,
+                    const char* expression, const char* file, int line) {
+        ++checks_;
+        if (actual.size() != expected.size()) {
+            std::ostringstream message;
+            message << expression << ": actual size [" << actual.size()
+                    << "] expected [" << expected.size() << "]";
+            fail(message.str(), file, line);
+            return;
+        }
+        for (std::size_t index = 0; index < actual.size(); ++index) {
+            if (actual[index] != expected[index]) {
+                std::ostringstream message;
+                message << expression << ": byte " << index << " is ["
+                        << static_cast<int>(actual[index])
+                        << "] expected ["
+                        << static_cast<int>(expected[index]) << "]";
+                fail(message.str(), file, line);
+                return;
+            }
+        }
     }
 
     [[nodiscard]] int checks() const noexcept { return checks_; }
@@ -76,6 +104,10 @@ struct Registrar {
 
 #define CHECK_EQ(ctx, actual, expected)                                        \
     (ctx).checkEqual((actual), (expected), #actual " == " #expected, __FILE__,  \
+                     __LINE__)
+
+#define CHECK_BYTES_EQ(ctx, actual, expected)                                  \
+    (ctx).checkBytes((actual), (expected), #actual " == " #expected, __FILE__, \
                      __LINE__)
 
 #define REQUIRE(ctx, condition)                                                \

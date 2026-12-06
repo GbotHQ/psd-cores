@@ -1,6 +1,6 @@
 # psd-cores — shared PSD reader/writer
 
-**Status:** P0/P1/P2/P4 breadth complete; lazy decode remains (0.2.0).
+**Status:** P0/P1/P2 complete; P4 breadth and lazy/streaming channel decode complete; the optional `compose` module remains a sketch (0.2.0).
 
 **Repository:** `~/dev/psd-cores`  
 **Library/package:** `psd-core` (`psd-core::psd-core`)  
@@ -51,14 +51,16 @@ and output formats.
 | Writer | PSD/PSB in all eight modes; 1/8/16/32-bit output as the mode allows; pixel layers, groups, masks, IDs/names, blend/opacity/fill/clipping/flags; raw, RLE, ZIP, and ZIP-with-prediction channels; 16/32-bit layer records in `Lr16`/`Lr32` |
 | Writer unknown blocks | Resources, global additional-info, layer additional-info, blending ranges, and mask extras preserved; dropped blocks reported when `preserveUnknown` is false |
 | Writer destination safety | Full validation/encoding in memory; path writes use a same-directory temporary and rename, so failures leave the destination untouched |
-| Memory budget | Eager bounded decode; `ReadOptions::memoryBudget`, default 1 GiB |
+| Memory budget | Eager decode bounded by `ReadOptions::memoryBudget` (default 1 GiB), and lazy per-channel decode where each call is charged its own budget |
+| Lazy channel decode | `ReadOptions::lazyChannels` records payload spans without pixels; `psd::Reader` and `psd::decodeChannel` decode one channel or layer at a time, byte-identical to the eager path (section 1.7) |
 | Parser safety limits | `kMaxLayerDepth` 128 (deeper groups flattened with a diagnostic); diagnostics capped at 4096 items / 1 KiB message / 512-byte path; saturating `Rect` accessors; 1-bit rows bounded by `(width+7)/8` |
 | Fuzzing | libFuzzer reader and writer round-trip targets under `fuzz/`; bounded campaign and minimized regressions (section 8.1) |
 
 `ReadOptions::decodeChannels` and `decodeComposite` let a caller skip pixel
 decode while keeping structure. Over-budget reads fail with
 `ErrorCode::MemoryBudgetExceeded` instead of returning partially decoded data.
-Lazy/streaming channel decode remains the next P1 slice (section 1.7).
+Lazy/streaming channel decode is implemented on top of the same channel spans
+(section 1.7).
 
 Tests live in `tests/`, fixtures in `tests/fixtures/` with a SHA-256
 `manifest.json`; `tools/generate_fixtures.py` regenerates them at authoring
@@ -305,36 +307,75 @@ the boundary values and the mask path, and
 - 1-bit ZIP reports the unsupported packing per affected channel and leaves
   that channel undecoded rather than inventing a layout.
 
-### 1.7 Lazy and streaming decode (design, not implemented)
+### 1.7 Lazy and streaming channel decode
 
-Eager decode remains the only implemented path in 0.2.0. The design for the
-next P1 slice, kept here so the API can be added without breaking consumers:
+Eager decode remains the default and its behaviour is unchanged. A caller can
+ask `read()` to record channel payload spans without decoding, then decode
+individual channels or planes on demand:
 
-1. Every `Channel` already records `compression`, `depth`, `dataLength`, and
-   (after this slice) the absolute `dataOffset` of its payload and the plane
-   dimensions the reader computed. A read with `decodeChannels=false` keeps the
-   structure and those spans, and charges only the source bytes it copies.
-2. A new additive entry point
-   `Result<std::shared_ptr<const ChannelData>> decodeChannel(
-   std::span<const std::byte> file, const Channel&, std::uint32_t width,
-   std::uint32_t height, std::uint64_t budget)` decodes one channel on demand.
-   Its memory bound is one channel's decoded size plus the zlib window
-   (64 KiB), charged before allocation. `read()` keeps its current signature.
-3. A `psd::Reader` owner (memory or path) holds the source bytes and the
-   structure-only `Document`, and exposes `decodeChannel(index)` and
-   `decodeCompositeChannel(id)` with the same per-call budget. A file-backed
-   owner can use pread for raw channels; RLE and ZIP still need their stream's
-   compressed bytes, so the bound is the channel payload, not the whole file.
-4. Region decode is only incremental for raw channels. RLE and ZIP require the
-   full channel stream because row offsets and the prediction filter are
-   sequential. The region API is therefore defined over decoded `ChannelData`
-   (`row(y)` already exists) and `Reader::decodeRegion` is deferred until a
-   consumer needs it; promising it for every codec would be a false bound.
-5. The eager path remains the default; a lazy reader must produce byte-identical
-   `ChannelData` for every fixture, which the existing `zip_sources.txt` /
-   `mode_sources.txt` hashes already cover.
+```cpp
+psd::ReadOptions options;
+options.lazyChannels = true;
+auto reader = psd::Reader::open("large.psd", options);   // or open(span)
+if (!reader.ok()) { /* status */ }
+const psd::Document& document = reader.value().document();
+const psd::Channel& red = document.layers[0].channels[0];
+auto plane = reader.value().decodeChannel(red);          // per-call budget
+```
 
-This is remaining work, not a claimed feature.
+1. Every `Channel` records the absolute `dataOffset` of its stored payload and
+   the plane `width`/`height` the reader computed (layer rectangle, mask
+   rectangle, group-section rectangle, or canvas). `dataLength` keeps its
+   pre-0.2.0 meaning. These fields are filled by every read, eager or lazy;
+   `lazyChannels = true` simply leaves `data` null instead of decoding.
+   `decodeChannels = false` and `decodeComposite = false` keep their meaning:
+   no pixels are decoded at read time, and `decodeComposite = false` still
+   leaves `Document::composite` null. Spans are recorded regardless, so even a
+   structure-only read can decode one channel later.
+2. The free function
+   `decodeChannel(std::span<const std::byte> file, const Channel&, std::uint64_t
+   budget)` decodes one layer, mask, or group-section channel from the source
+   bytes. The `Channel` is self-describing, and PSD v1 versus PSB v2 is read
+   from the file header. `read()` keeps its signature. `psd::Reader` (memory or
+   path) owns a source snapshot and the structure-only `Document` and exposes
+   `decodeChannel`, `decodeLayer`, and `decodeCompositeChannel`; it forces
+   `lazyChannels` so a caller cannot accidentally decode everything at open.
+3. Ownership: each decode call returns a fresh
+   `std::shared_ptr<const ChannelData>` owned by the caller. Nothing is cached
+   in the document and the `Channel` is not mutated, so dropping the pointer
+   frees the plane and residency is exactly what the caller keeps. The `Reader`
+   owns a copy of the source bytes (`open(span)` copies; `open(path)` reads the
+   file once), so later on-disk changes are not observed and the caller's
+   buffer may be freed. Destroying the `Reader` frees the snapshot and document
+   but not data already returned. A `Channel` or `Layer` reference passed back
+   to the `Reader` must not outlive it.
+4. Accounting: at read time a lazy document charges nothing for pixels. Each
+   decode call gets its own budget (the reader's `memoryBudget` by default, or
+   the per-call override); the decoded plane plus codec scratch is charged
+   before allocation, and exceeding it fails with
+   `ErrorCode::MemoryBudgetExceeded` without returning partial data. Planes
+   returned by earlier calls are not counted against later calls; the caller
+   decides how many stay resident. The source byte snapshot and the document
+   structure are not charged, matching the eager path, which never charged its
+   input buffer.
+5. Per-codec bound: a layer, mask, or group channel is one plane (plus the zlib
+   window for ZIP). Raw and RLE merged planes are one plane; an RLE plane
+   charges only its own slice of the shared row-count table, not the whole
+   table. A ZIP merged image is one deflate stream for all planes, so decoding
+   one of its planes inflates the whole composite transiently under that call's
+   budget before returning the requested plane. That peak is documented rather
+   than hidden and is still bounded. Region/row-range decode
+   (`Reader::decodeRegion`) is not offered: RLE counts and the ZIP prediction
+   filter are sequential, so a region API would be a false bound.
+   `ChannelData::row(y)` remains the row accessor over a decoded plane.
+6. Equivalence: the lazy path reuses the same decode helpers as the eager path,
+   and `tests/test_reader_pixels.cpp` compares every valid fixture channel and
+   merged plane byte-for-byte against an eager read;
+   `tests/test_ae_parity.cpp` repeats the AnimeEffects corpus against its
+   psd-tools hashes. Payload corruption or truncation is reported by the decode
+   call rather than by the structure read, which is what lets `bad_rle.psd` and
+   `truncated_composite.psd` read structurally and fail only on the affected
+   plane. Measured eager-versus-lazy time and peak RSS are in section 8.7.
 
 ## 2. Non-negotiable rules
 
@@ -849,7 +890,8 @@ timing assertions. The 0.2.0 measurements are recorded in section 8.5.
 
 | Path | Reader | Writer |
 |---|---|---|
-| Lazy/streaming channel decode | Structure-only reads exist (`decodeChannels`/`decodeComposite` off); design in section 1.7 | n/a |
+| Lazy/streaming channel decode | Implemented for layer, mask, group, and merged channels (section 1.7); a ZIP merged image inflates the whole stream transiently to return one plane | n/a |
+| Region/row-range decode | Not offered; `ChannelData::row(y)` reads rows of a decoded plane | n/a |
 | Group nesting > `kMaxLayerDepth` | Flattened at the enclosing level with `LayerStructureRepaired` | `UnsupportedFeature`; flatten the model |
 | Vector/user mask parameters | Preserved as raw mask `extra` bytes with `UnsupportedMaskParameters` | Preserved verbatim |
 | Missing composite | Null composite, `MissingComposite` diagnostic | `NotImplemented` unless `writeComposite=false` |
@@ -925,6 +967,58 @@ Bitmap/CMYK/Lab/Indexed/Duotone/Multichannel document is written back and
 re-read, and an implicit depth change must still fail without output.
 
 
+### 8.7 Lazy decode report (0.2.0)
+
+`psd-core-bench` runs the same decoding workload two ways. Eager calls
+`psd::read()` and decodes everything. Lazy calls `psd::Reader::open()` and then
+decodes every layer, mask, group-section, and merged channel one at a time,
+dropping each result; both report the same `decoded` byte total, so the times
+are comparable. Each row below is a fresh process, because `ru_maxrss` never
+drops within a process.
+
+Largest existing fixture (`tests/fixtures/rgb8_rle.psb`, 1,890 bytes, 354
+decoded channel bytes, 4 layers), 5,000 in-memory iterations:
+
+```sh
+build/psd-core-bench --iterations 5000 tests/fixtures/rgb8_rle.psb
+build/psd-core-bench --lazy --iterations 5000 tests/fixtures/rgb8_rle.psb
+build/psd-core-bench --structure-only --iterations 5000 tests/fixtures/rgb8_rle.psb
+```
+
+| mode | min ms | median ms | mean ms | peak RSS |
+|---|---|---|---|---|
+| eager | 0.015 | 0.016 | 0.021 | 7,956 KiB |
+| lazy, all channels | 0.019 | 0.020 | 0.025 | 7,804 KiB |
+| structure only | 0.011 | 0.011 | 0.011 | 7,832 KiB |
+
+At this size the process baseline is about 7.8 MiB, so there is no measurable
+residency difference; lazy pays a small per-call overhead. The fixture corpus
+is deliberately tiny, so a generated document is used for the residency claim:
+
+```sh
+build/psd-core-bench --make-synthetic /tmp/psd-core-bench-large.psd \
+    --layers 24 --size 1024 --compression 1
+# wrote 9,987,016 bytes / 78,643,200 decoded bytes
+build/psd-core-bench --iterations 31 /tmp/psd-core-bench-large.psd
+build/psd-core-bench --lazy --iterations 31 /tmp/psd-core-bench-large.psd
+build/psd-core-bench --structure-only --iterations 11 /tmp/psd-core-bench-large.psd
+```
+
+| mode | iterations | min ms | median ms | mean ms | peak RSS |
+|---|---|---|---|---|---|
+| eager | 31 | 39.708 | 40.814 | 42.704 | 92,116 KiB |
+| lazy, all channels | 31 | 39.971 | 43.674 | 44.479 | 25,012 KiB |
+| structure only | 11 | 0.037 | 0.038 | 0.046 | 23,796 KiB |
+
+The lazy peak is the bench's 9.5 MiB input buffer, the Reader's own snapshot of
+it, and one decoded 1 MiB plane; the eager peak holds all 75 MiB of decoded
+planes. Decoding every channel on demand is about 7% slower than the eager
+bulk path, as expected from per-call setup. Time to structure is three orders
+of magnitude lower (0.038 ms versus 40.8 ms), and a caller that keeps one plane
+instead of all of them stays near the file size rather than the decoded size.
+These numbers are a report, not a ctest gate. The bench ran through `heavygate`
+(`--tree build`) on this host; medians move with host load.
+
 ## 9. Licensing
 
 **Decision:** BSD-2-Clause. It is GPLv3-compatible and permissive enough for
@@ -958,18 +1052,18 @@ decision before 1.0.
   (vendored snapshot and `FetchContent`) with no install step; the source path
   is the CI-tested default (`tools/test-consumer.sh`).
 
-### P1 — Reader — **breadth complete**
+### P1 — Reader — **complete**
 
 - Header, resources, layer records, groups, masks, IDs.
 - Raw/RLE/ZIP/ZIP-prediction channels; 1/8/16/32-bit; all eight color modes;
   PSD/PSB; `Lr16`/`Lr32`.
 - Eager decode under a caller memory budget; `decodeChannels` and
-  `decodeComposite` opt-outs.
+  `decodeComposite` opt-outs; lazy per-channel decode with byte-identical
+  results (section 1.7).
 - **Exit:** corpus fixtures parse; malformed/truncated inputs fail with
   diagnostics; ASan/UBSan clean on the test suite; structure and channel bytes
   cross-checked against psd-tools on the generated corpus and 59 real consumer
   PSDs; every mode/depth/compression path has a recorded sample hash.
-- **Remaining P1:** lazy/streaming channels (design in section 1.7).
 
 ### P2 — Writer and round-trip — **complete**
 
@@ -991,15 +1085,15 @@ decision before 1.0.
 - **Exit:** no app runs three parsers; each app has a pinned library version and
   its own integration tests.
 
-### P4 — Breadth and hardening — **complete except lazy decode**
+### P4 — Breadth and hardening — **complete**
 
 - 32-bit, CMYK/Lab/Indexed/Duotone/Multichannel/1-bit read and write,
   text/smart-object/adjustment structural exposure, PSB writer breadth, ZIP
-  writing, explicit depth conversion.
+  writing, explicit depth conversion, lazy/streaming channels.
 - AnimeEffects differential corpus, read-time/memory report, fuzz and security
   hardening.
-- **Remaining:** lazy/streaming channels (section 1.7) and the `compose`
-  module, which is still an optional sketch rather than an implementation.
+- **Remaining:** the `compose` module, which is still an optional sketch rather
+  than an implementation.
 - **Exit:** 1.0 criteria: one core, one writer, no app caps in core, combined
   corpus/fuzz clean, license/provenance complete.
 

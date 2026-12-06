@@ -452,3 +452,117 @@ PSD_TEST(ae_importable_corpus_matches_psd_tools) {
         }
     }
 }
+
+PSD_TEST(ae_importable_corpus_lazy_decode_matches_psd_tools) {
+    // The same ground truth, decoded one channel at a time through Reader.
+    // These files are raw/RLE, so a lazy read must produce exactly the bytes
+    // psd-tools recorded and must not add a diagnostic.
+    Corpus corpus;
+    const bool loaded = loadCorpus(corpus);
+    REQUIRE(ctx, loaded);
+    REQUIRE(ctx, corpus.files.size() >= 6U);
+
+    psd::ReadOptions options;
+    options.lazyChannels = true;
+    std::size_t decodedChannels = 0;
+    for (const auto& file : corpus.files) {
+        auto reader =
+            psd::Reader::open(psdtest::fixturePath(file.name), options);
+        if (!reader.ok()) {
+            ctx.fail(file.name + ": Reader::open failed: " +
+                         psd::errorCodeName(reader.status().code) + ": " +
+                         reader.status().message,
+                     __FILE__, __LINE__);
+            continue;
+        }
+        const psd::Reader& source = reader.value();
+        const psd::Document& document = source.document();
+        if (!document.diagnostics.empty()) {
+            ctx.fail(file.name + ": " +
+                         std::to_string(document.diagnostics.size()) +
+                         " diagnostic(s) on a valid lazy file; first: " +
+                         document.diagnostics.items().front().message,
+                     __FILE__, __LINE__);
+        }
+        CHECK_EQ(ctx, document.diagnostics.size(), 0U);
+        CHECK_EQ(ctx, document.header.version, file.version);
+        CHECK_EQ(ctx, document.header.width, file.width);
+        CHECK_EQ(ctx, document.header.height, file.height);
+
+        std::vector<FlatLayer> flat;
+        flatten(document.layers, -1, 0, flat);
+        for (const auto& expected : corpus.layers) {
+            if (expected.file != file.name) {
+                continue;
+            }
+            const std::string scope =
+                file.name + " layer[" + std::to_string(expected.index) + "]";
+            REQUIRE(ctx, static_cast<std::size_t>(expected.index) <
+                             flat.size());
+            const FlatLayer& actual = flat[static_cast<std::size_t>(
+                expected.index)];
+            CHECK_EQ(ctx, actual.index, expected.index);
+            CHECK_EQ(ctx, actual.parent, expected.parent);
+            CHECK_EQ(ctx, actual.depth, expected.depth);
+
+            const auto channels =
+                corpus.layerChannels.find({file.name, expected.index});
+            if (channels == corpus.layerChannels.end()) {
+                continue;
+            }
+            for (const auto& recorded : channels->second) {
+                const psd::Channel* channel =
+                    findChannel(actual.layer->channels, recorded.id);
+                if (channel == nullptr) {
+                    ctx.fail(scope + ": channel " +
+                                 std::to_string(recorded.id) + " missing",
+                             __FILE__, __LINE__);
+                    continue;
+                }
+                if (channel->decoded()) {
+                    ctx.fail(scope + ": channel " +
+                                 std::to_string(recorded.id) +
+                                 " was decoded eagerly by a lazy read",
+                             __FILE__, __LINE__);
+                    continue;
+                }
+                auto decoded = source.decodeChannel(*channel);
+                if (!decoded.ok()) {
+                    ctx.fail(scope + ": channel " +
+                                 std::to_string(recorded.id) +
+                                 " lazy decode failed: " +
+                                 std::string(psd::errorCodeName(
+                                     decoded.status().code)) +
+                                 ": " + decoded.status().message,
+                             __FILE__, __LINE__);
+                    continue;
+                }
+                CHECK_EQ(ctx, decoded.value()->width, recorded.width);
+                CHECK_EQ(ctx, decoded.value()->height, recorded.height);
+                CHECK_EQ(ctx, fnv1a64(decoded.value()->bytes), recorded.hash);
+                ++decodedChannels;
+            }
+        }
+
+        const auto composite = corpus.compositeChannels.find(file.name);
+        REQUIRE(ctx, composite != corpus.compositeChannels.end());
+        for (const auto& recorded : composite->second) {
+            auto decoded = source.decodeCompositeChannel(recorded.id);
+            if (!decoded.ok()) {
+                ctx.fail(file.name + ": composite channel " +
+                             std::to_string(recorded.id) +
+                             " lazy decode failed: " +
+                             std::string(
+                                 psd::errorCodeName(decoded.status().code)) +
+                             ": " + decoded.status().message,
+                         __FILE__, __LINE__);
+                continue;
+            }
+            CHECK_EQ(ctx, decoded.value()->width, recorded.width);
+            CHECK_EQ(ctx, decoded.value()->height, recorded.height);
+            CHECK_EQ(ctx, fnv1a64(decoded.value()->bytes), recorded.hash);
+            ++decodedChannels;
+        }
+    }
+    CHECK(ctx, decodedChannels >= 35U);
+}
