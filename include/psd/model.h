@@ -240,6 +240,23 @@ struct Channel {
     /// Null when the channel was not decoded (caller opted out, or a
     /// diagnostic explains why).
     std::shared_ptr<const ChannelData> data;
+    /// Absolute file offset of this channel's stored payload. For a layer,
+    /// mask, or group-section channel it is the byte after the channel's
+    /// 2-byte compression field. For a merged-image channel it is the start of
+    /// the plane's row data (raw and RLE) or of the merged ZIP stream. 0 when
+    /// the channel did not come from a parsed file, for example a model built
+    /// for the writer; such a channel cannot be decoded lazily.
+    ///
+    /// The span is meaningful for a channel produced by read() even when
+    /// `data` is null, which is what makes an on-demand decode possible.
+    std::uint64_t dataOffset = 0;
+    /// Plane dimensions the reader computed for this channel: the layer
+    /// rectangle for pixel channels, the mask rectangle for -2/-3 channels,
+    /// the group-section rectangle for a group's opening record, and the
+    /// canvas for merged-image channels. 0x0 for a channel whose record has no
+    /// area. Equal to `data->width`/`data->height` once the channel is decoded.
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
 
     [[nodiscard]] bool decoded() const noexcept { return data != nullptr; }
 };

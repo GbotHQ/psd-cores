@@ -50,9 +50,9 @@ constexpr std::uint16_t kMaxChannels = 56U;
 /// ZIP channel decoding is a build option. Without it, a ZIP-compressed
 /// channel must not decode as empty or garbage data: the read fails and says
 /// why. Raw and RLE documents read normally.
-[[noreturn]] void throwZipNotBuilt(std::uint16_t compression,
-                                   std::uint64_t offset) {
-    throw ParseError(
+[[nodiscard]] ParseError zipNotBuiltError(std::uint16_t compression,
+                                          std::uint64_t offset) {
+    return ParseError(
         ErrorCode::UnsupportedFeature,
         std::string(compressionName(static_cast<Compression>(compression))) +
             "-compressed channel, but this psd-core build has no ZIP support "
@@ -60,6 +60,11 @@ constexpr std::uint16_t kMaxChannels = 56U;
             "Configure with -DPSD_CORE_ENABLE_ZIP=ON and zlib installed, or "
             "-DPSD_CORE_FETCH_ZLIB=ON to build a pinned zlib.",
         offset);
+}
+
+[[noreturn]] void throwZipNotBuilt(std::uint16_t compression,
+                                   std::uint64_t offset) {
+    throw zipNotBuiltError(compression, offset);
 }
 #endif
 
@@ -139,6 +144,28 @@ private:
     std::uint64_t limit_;
     std::uint64_t used_ = 0;
 };
+
+/// Where the merged image data lives, for a later composite channel decode.
+struct LazyContext {
+    bool hasComposite = false;
+    std::uint64_t compositePayloadOffset = 0;
+    std::uint64_t compositePayloadLength = 0;
+};
+
+[[nodiscard]] bool spanInside(std::span<const std::byte> bytes,
+                              std::uint64_t offset,
+                              std::uint64_t length) noexcept {
+    return offset <= static_cast<std::uint64_t>(bytes.size()) &&
+           length <= static_cast<std::uint64_t>(bytes.size()) - offset;
+}
+
+/// PSD v1 uses 16-bit and PSB v2 uses 32-bit RLE row counts. A channel span
+/// does not carry the container version, so a caller-supplied file image is
+/// sniffed at the header the reader already validated.
+[[nodiscard]] bool isPsbImage(std::span<const std::byte> bytes) noexcept {
+    return bytes.size() >= 6U && byteToU8(bytes[4]) == 0U &&
+           byteToU8(bytes[5]) == 2U;
+}
 
 [[nodiscard]] std::string readPascalName(Cursor& cursor,
                                          std::size_t alignment,
@@ -756,6 +783,103 @@ makeChannelData(std::uint32_t width, std::uint32_t height,
     return data;
 }
 
+/// Decode one channel payload. `compression` must be supported for `depth`;
+/// callers check that first so an unsupported combination can be reported as a
+/// diagnostic or an error instead of reaching a codec that has no layout for
+/// it. RAW, RLE, and the two ZIP codes share this function so an eager read and
+/// a lazy decode cannot diverge.
+[[nodiscard]] std::vector<std::byte> decodePayload(
+    std::span<const std::byte> payload, std::uint16_t compression,
+    std::uint32_t width, std::uint32_t height, std::uint16_t depth,
+    bool isPsb, std::uint64_t offset, bool* trailing) {
+    switch (compression) {
+        case 0U:
+            return detail::decodeRawChannel(payload, width, height, depth,
+                                            offset, trailing);
+        case 1U:
+            return detail::decodeRleChannel(payload, width, height, depth,
+                                            isPsb, offset, trailing);
+        case 2U:
+        case 3U:
+#if PSD_CORE_HAS_ZIP
+            return detail::decodeZipChannel(payload, width, height, depth,
+                                            compression == 3U, offset,
+                                            trailing);
+#else
+            throwZipNotBuilt(compression, offset);
+#endif
+        default:
+            throw ParseError(ErrorCode::UnsupportedFeature,
+                             "unsupported channel compression code " +
+                                 std::to_string(compression),
+                             offset);
+    }
+}
+
+/// Decode one layer/mask/group-section channel from its recorded span.
+/// The caller supplies the budget so Reader::decodeLayer can charge several
+/// channels against one limit. Errors are returned, not thrown; the public
+/// entry points catch ParseError from the codecs and budget.
+[[nodiscard]] Result<std::shared_ptr<const ChannelData>>
+decodeLayerChannelSpan(std::span<const std::byte> bytes,
+                       const Channel& channel, bool isPsb, Budget& budget,
+                       const std::string& scope) {
+    if (channel.data != nullptr) {
+        return channel.data;
+    }
+    if (channel.dataOffset == 0U || channel.dataLength < 2U) {
+        return Status::failure(
+            ErrorCode::Malformed,
+            "channel " + std::to_string(channel.id) +
+                " has no recorded payload span; only channels produced by "
+                "psd::read() or psd::Reader::open() can be decoded",
+            0);
+    }
+    const std::uint64_t payloadLength = channel.dataLength - 2U;
+    if (!spanInside(bytes, channel.dataOffset, payloadLength)) {
+        return Status::failure(
+            ErrorCode::Truncated,
+            "channel " + std::to_string(channel.id) + " payload (" +
+                std::to_string(payloadLength) + " bytes at " +
+                std::to_string(channel.dataOffset) + ") is outside the " +
+                std::to_string(bytes.size()) + "-byte buffer",
+            channel.dataOffset);
+    }
+    if (!detail::channelCompressionSupported(channel.depth,
+                                             channel.compression)) {
+        return Status::failure(
+            ErrorCode::UnsupportedFeature,
+            "channel " + std::to_string(channel.id) + " uses " +
+                compressionName(
+                    static_cast<Compression>(channel.compression)) +
+                " compression, which is not defined for " +
+                std::to_string(channel.depth) +
+                "-bit samples (raw and RLE are defined for 1-bit data; "
+                "8/16/32-bit data also use ZIP and ZIP with prediction)",
+            channel.dataOffset);
+    }
+#if !PSD_CORE_HAS_ZIP
+    if (channel.compression == 2U || channel.compression == 3U) {
+        const ParseError error =
+            zipNotBuiltError(channel.compression, channel.dataOffset);
+        return Status::failure(error.code(), error.what(), error.offset());
+    }
+#endif
+    const std::uint64_t expected = detail::decodedChannelBytes(
+        channel.width, channel.height, channel.depth, channel.dataOffset);
+    budget.charge(expected, channel.dataOffset, scope);
+    const auto payload = bytes.subspan(
+        static_cast<std::size_t>(channel.dataOffset),
+        static_cast<std::size_t>(payloadLength));
+    bool trailing = false;
+    std::vector<std::byte> samples =
+        decodePayload(payload, channel.compression, channel.width,
+                      channel.height, channel.depth, isPsb,
+                      channel.dataOffset, &trailing);
+    return makeChannelData(channel.width, channel.height, channel.depth,
+                           std::move(samples));
+}
+
 void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                          const ReadOptions& options, Budget& budget,
                          Diagnostics& diagnostics) {
@@ -769,11 +893,25 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
             channel.compression = blob.compression;
             channel.depth = header.depth;
             channel.dataLength = blob.length;
+            const Dimensions dimensions = channelDimensions(record, blob.id);
+            channel.dataOffset = blob.payloadOffset;
+            channel.width = dimensions.width;
+            channel.height = dimensions.height;
             if (options.decodeChannels) {
-                if (detail::channelCompressionSupported(header.depth,
-                                                        blob.compression)) {
-                    const Dimensions dimensions =
-                        channelDimensions(record, blob.id);
+                if (!detail::channelCompressionSupported(header.depth,
+                                                         blob.compression)) {
+                    diagnostics.add(
+                        Severity::Warning,
+                        DiagnosticCode::UnsupportedCompression,
+                        std::string("layer channel ") +
+                            std::to_string(blob.id) + " uses " +
+                            compressionName(
+                                static_cast<Compression>(blob.compression)) +
+                            " compression, which this release does not decode "
+                            "(" +
+                            std::string(supportedCompressionText()) + ")",
+                        blob.offset, path);
+                } else if (!options.lazyChannels) {
                     const std::uint64_t expected = detail::decodedChannelBytes(
                         dimensions.width, dimensions.height, header.depth,
                         blob.offset);
@@ -787,27 +925,10 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
 #endif
                     budget.charge(expected, blob.offset, path);
                     bool trailing = false;
-                    std::vector<std::byte> bytes;
-                    if (blob.compression == 0U) {
-                        bytes = detail::decodeRawChannel(
-                            blob.payload, dimensions.width, dimensions.height,
-                            header.depth, blob.payloadOffset, &trailing);
-                    } else if (blob.compression == 1U) {
-                        bytes = detail::decodeRleChannel(
-                            blob.payload, dimensions.width, dimensions.height,
-                            header.depth, header.isPsb(), blob.payloadOffset,
-                            &trailing);
-                    } else {
-#if PSD_CORE_HAS_ZIP
-                        bytes = detail::decodeZipChannel(
-                            blob.payload, dimensions.width, dimensions.height,
-                            header.depth, blob.compression == 3U,
-                            blob.payloadOffset, &trailing);
-#else
-                        throwZipNotBuilt(blob.compression,
-                                         blob.payloadOffset);
-#endif
-                    }
+                    std::vector<std::byte> bytes = decodePayload(
+                        blob.payload, blob.compression, dimensions.width,
+                        dimensions.height, header.depth, header.isPsb(),
+                        blob.payloadOffset, &trailing);
                     if (trailing) {
                         diagnostics.add(
                             Severity::Warning, DiagnosticCode::TrailingBytes,
@@ -817,18 +938,6 @@ void decodeLayerChannels(FlatLayerInfo& info, const Header& header,
                     channel.data = makeChannelData(
                         dimensions.width, dimensions.height, header.depth,
                         std::move(bytes));
-                } else {
-                    diagnostics.add(
-                        Severity::Warning,
-                        DiagnosticCode::UnsupportedCompression,
-                        std::string("layer channel ") +
-                            std::to_string(blob.id) + " uses " +
-                            compressionName(
-                                static_cast<Compression>(blob.compression)) +
-                            " compression, which this release does not decode "
-                            "(" +
-                            std::string(supportedCompressionText()) + ")",
-                        blob.offset, path);
                 }
             }
             record.channels.push_back(std::move(channel));
@@ -1116,7 +1225,7 @@ void parseResources(Cursor& cursor, Document& document) {
 [[nodiscard]] std::shared_ptr<ImageData>
 parseComposite(Cursor& cursor, const Header& header,
                const ReadOptions& options, Budget& budget,
-               Diagnostics& diagnostics) {
+               Diagnostics& diagnostics, LazyContext* lazyContext) {
     if (!options.decodeComposite) {
         return nullptr;
     }
@@ -1136,6 +1245,13 @@ parseComposite(Cursor& cursor, const Header& header,
 
     const std::uint64_t startOffset = cursor.offset();
     const std::uint16_t compression = cursor.u16("image data compression");
+    const std::uint64_t payloadOffset = cursor.offset();
+    const std::uint64_t payloadLength = cursor.remaining();
+    if (lazyContext != nullptr) {
+        lazyContext->hasComposite = true;
+        lazyContext->compositePayloadOffset = payloadOffset;
+        lazyContext->compositePayloadLength = payloadLength;
+    }
     auto image = std::make_shared<ImageData>();
     image->compression = compression;
     const auto ids = psd::compositeChannelIds(header);
@@ -1145,6 +1261,12 @@ parseComposite(Cursor& cursor, const Header& header,
         channel.id = id;
         channel.compression = compression;
         channel.depth = header.depth;
+        channel.width = header.width;
+        channel.height = header.height;
+        // Raw and RLE planes get their per-plane offset below; a ZIP stream
+        // starts here for every plane. Unsupported compression keeps this
+        // offset so the span is still introspectable.
+        channel.dataOffset = payloadOffset;
         image->channels.push_back(channel);
     }
 
@@ -1168,6 +1290,82 @@ parseComposite(Cursor& cursor, const Header& header,
                 startOffset);
         }
         cursor.skip(cursor.remaining(), "undecoded composite data");
+    } else if (options.lazyChannels) {
+        if (compression == 0U) {
+            // One stored plane per channel, back to back.
+            std::uint64_t planeOffset = payloadOffset;
+            for (auto& channel : image->channels) {
+                channel.dataOffset = planeOffset;
+                planeOffset += storedPlaneBytes;
+            }
+            const std::uint64_t total = checkedMul(
+                storedPlaneBytes, image->channels.size(), startOffset,
+                "merged raw composite size");
+            if (total <= cursor.remaining()) {
+                cursor.skip(static_cast<std::size_t>(total),
+                            "merged raw composite");
+            } else {
+                // A later decode reports the missing data; the structure is
+                // still valid and no partial pixels were produced here.
+                cursor.skip(cursor.remaining(),
+                            "truncated merged raw composite");
+            }
+        } else if (compression == 1U) {
+            // The row-count table is shared by all planes; scan it to record
+            // where this plane's row data starts. Only the table is walked,
+            // not the row data, so a lazy read stays proportional to the
+            // stored row counts rather than the pixels.
+            const std::uint64_t rows = checkedMul(
+                header.height, header.channels, startOffset,
+                "merged RLE row count");
+            const std::uint64_t countEntrySize = header.isPsb() ? 4U : 2U;
+            const std::uint64_t tableBytes = checkedMul(
+                rows, countEntrySize, startOffset,
+                "merged RLE row-count table size");
+            if (tableBytes <= cursor.remaining()) {
+                Cursor table = cursor.sub(
+                    static_cast<std::size_t>(tableBytes),
+                    "merged RLE row-count table");
+                std::uint64_t dataOffset = cursor.offset();
+                for (auto& channel : image->channels) {
+                    channel.dataOffset = dataOffset;
+                    std::uint64_t rowBytes = 0;
+                    for (std::uint32_t row = 0; row < header.height; ++row) {
+                        rowBytes += header.isPsb()
+                                        ? table.u32("RLE row count")
+                                        : table.u16("RLE row count");
+                    }
+                    dataOffset += rowBytes;
+                }
+                const std::uint64_t rowDataBytes =
+                    dataOffset - cursor.offset();
+                if (rowDataBytes <= cursor.remaining()) {
+                    cursor.skip(static_cast<std::size_t>(rowDataBytes),
+                                "merged RLE row data");
+                } else {
+                    cursor.skip(cursor.remaining(),
+                                "truncated merged RLE row data");
+                }
+            } else {
+                // Leave every plane's data past the truncated table so a
+                // decode fails cleanly instead of reading counts as rows.
+                const std::uint64_t dataOffset = payloadOffset + tableBytes;
+                for (auto& channel : image->channels) {
+                    channel.dataOffset = dataOffset;
+                }
+                cursor.skip(cursor.remaining(),
+                            "truncated merged RLE row-count table");
+            }
+        } else {
+            // ZIP (2) and ZIP with prediction (3). The merged section is one
+            // stream for all planes (or one stream per plane); a single
+            // plane cannot be inflated without walking the stream. Keep the
+            // shared span and let the decode call inflate under its budget.
+            // A plain lazy read() has no composite decode entry point, but
+            // the structure and spans are still exposed.
+            cursor.skip(cursor.remaining(), "deferred merged ZIP data");
+            return image;
+        }
     } else if (compression == 0U) {
         for (std::size_t i = 0; i < image->channels.size(); ++i) {
             Channel& channel = image->channels[i];
@@ -1183,14 +1381,14 @@ parseComposite(Cursor& cursor, const Header& header,
                         std::to_string(storedPlaneBytes) + " needed)",
                     cursor.offset());
             }
+            channel.dataOffset = cursor.offset();
             const auto payload =
                 cursor.bytes(static_cast<std::size_t>(storedPlaneBytes),
                              "merged raw channel");
             channel.data = makeChannelData(
                 header.width, header.height, header.depth,
                 detail::decodeRawChannel(payload, header.width, header.height,
-                                         header.depth, cursor.offset() -
-                                             storedPlaneBytes,
+                                         header.depth, channel.dataOffset,
                                          nullptr));
         }
     } else if (compression == 1U) {
@@ -1216,14 +1414,15 @@ parseComposite(Cursor& cursor, const Header& header,
             const std::span<const std::uint32_t> counts(
                 allCounts.data() + countOffset, header.height);
             countOffset += header.height;
+            channel.dataOffset = cursor.offset();
             // The row-data cursor is shared by every channel, so "unconsumed"
             // here is the next channel's data, not trailing bytes.
             auto bytes = detail::decodeRleRows(
-                cursor, counts, header.width, header.depth, cursor.offset(),
+                cursor, counts, header.width, header.depth, channel.dataOffset,
                 nullptr);
             if (header.depth == 1U) {
                 bytes = detail::unpackBits1(bytes, header.width, header.height,
-                                            cursor.offset());
+                                            channel.dataOffset);
             }
             channel.data = makeChannelData(
                 header.width, header.height, header.depth, std::move(bytes));
@@ -1439,7 +1638,8 @@ void reportColorModeData(Document& document, std::uint64_t offset) {
 }
 
 [[nodiscard]] Document readDocument(std::span<const std::byte> bytes,
-                                    const ReadOptions& options) {
+                                    const ReadOptions& options,
+                                    LazyContext* lazyContext) {
     Document document;
     Cursor cursor(bytes);
     if (bytes.size() < 26U) {
@@ -1577,7 +1777,8 @@ void reportColorModeData(Document& document, std::uint64_t offset) {
     parseLayerAndMask(cursor, document, options, memoryBudget);
     if (options.decodeComposite) {
         document.composite = parseComposite(cursor, document.header, options,
-                                            memoryBudget, document.diagnostics);
+                                            memoryBudget, document.diagnostics,
+                                            lazyContext);
         if (!cursor.empty()) {
             document.diagnostics.add(
                 Severity::Warning, DiagnosticCode::TrailingBytes,
@@ -1591,10 +1792,15 @@ void reportColorModeData(Document& document, std::uint64_t offset) {
 
 } // namespace
 
-Result<Document> read(std::span<const std::byte> bytes,
-                      const ReadOptions& options) {
+namespace {
+
+/// Parse with the public no-throw contract. `lazyContext` receives the merged
+/// image span when the caller needs to decode composite planes later.
+[[nodiscard]] Result<Document>
+readDocumentChecked(std::span<const std::byte> bytes,
+                    const ReadOptions& options, LazyContext* lazyContext) {
     try {
-        return Result<Document>(readDocument(bytes, options));
+        return Result<Document>(readDocument(bytes, options, lazyContext));
     } catch (const ParseError& error) {
         return Result<Document>(
             Status::failure(error.code(), error.what(), error.offset()));
@@ -1611,38 +1817,39 @@ Result<Document> read(std::span<const std::byte> bytes,
     }
 }
 
-Result<Document> read(const std::filesystem::path& path,
-                      const ReadOptions& options) {
+/// Read a whole file into memory. Shared by read(path) and Reader::open(path)
+/// so their I/O errors are identical.
+[[nodiscard]] Result<std::vector<std::byte>>
+loadFileBytes(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) {
-        return Result<Document>(
+        return Result<std::vector<std::byte>>(
             Status::failure(ErrorCode::IoError,
                             "cannot open " + path.string(), 0));
     }
     const std::streampos end = input.tellg();
     if (end < 0) {
-        return Result<Document>(
-            Status::failure(ErrorCode::IoError,
-                            "cannot determine the size of " + path.string(), 0));
+        return Result<std::vector<std::byte>>(Status::failure(
+            ErrorCode::IoError,
+            "cannot determine the size of " + path.string(), 0));
     }
     const auto size = static_cast<std::uintmax_t>(end);
     if (size > std::numeric_limits<std::size_t>::max()) {
-        return Result<Document>(
-            Status::failure(ErrorCode::IoError,
-                            "file is too large address space", 0));
+        return Result<std::vector<std::byte>>(Status::failure(
+            ErrorCode::IoError, "file is too large address space", 0));
     }
     input.seekg(0, std::ios::beg);
     std::vector<std::byte> buffer;
     try {
         buffer.resize(static_cast<std::size_t>(size));
     } catch (const std::bad_alloc&) {
-        return Result<Document>(Status::failure(
+        return Result<std::vector<std::byte>>(Status::failure(
             ErrorCode::MemoryBudgetExceeded,
             "cannot allocate " + std::to_string(size) +
                 " bytes to read " + path.string(),
             0));
     } catch (const std::exception& error) {
-        return Result<Document>(Status::failure(
+        return Result<std::vector<std::byte>>(Status::failure(
             ErrorCode::IoError,
             "cannot buffer " + std::to_string(size) + " bytes from " +
                 path.string() + ": " + error.what(),
@@ -1653,17 +1860,405 @@ Result<Document> read(const std::filesystem::path& path,
             input.read(reinterpret_cast<char*>(buffer.data()),
                        static_cast<std::streamsize>(buffer.size()));
         } catch (const std::exception& error) {
-            return Result<Document>(Status::failure(
+            return Result<std::vector<std::byte>>(Status::failure(
                 ErrorCode::IoError,
                 "failed to read " + path.string() + ": " + error.what(), 0));
         }
         if (!input) {
-            return Result<Document>(
-                Status::failure(ErrorCode::IoError,
-                                "failed to read " + path.string(), 0));
+            return Result<std::vector<std::byte>>(Status::failure(
+                ErrorCode::IoError,
+                "failed to read " + path.string(), 0));
         }
     }
-    return read(std::span<const std::byte>(buffer), options);
+    return Result<std::vector<std::byte>>(std::move(buffer));
+}
+
+/// Shared implementation of the public one-channel decode. `budget` is
+/// supplied by the caller so Reader::decodeLayer can charge a layer against
+/// one limit.
+[[nodiscard]] Result<std::shared_ptr<const ChannelData>>
+decodeChannelChecked(std::span<const std::byte> bytes, const Channel& channel,
+                     std::uint64_t memoryBudget) {
+    try {
+        const std::uint64_t limit =
+            memoryBudget == 0U ? kDefaultMemoryBudget : memoryBudget;
+        Budget budget(limit);
+        return decodeLayerChannelSpan(
+            bytes, channel, isPsbImage(bytes), budget,
+            "channel " + std::to_string(channel.id));
+    } catch (const ParseError& error) {
+        return Result<std::shared_ptr<const ChannelData>>(
+            Status::failure(error.code(), error.what(), error.offset()));
+    } catch (const std::bad_alloc&) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::MemoryBudgetExceeded,
+            "allocation failed while decoding a channel", 0));
+    } catch (const std::exception& error) {
+        return Result<std::shared_ptr<const ChannelData>>(
+            Status::failure(ErrorCode::Malformed, error.what(), 0));
+    } catch (...) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::Malformed, "unknown channel decode failure", 0));
+    }
+}
+
+/// Decode one merged-image plane from a Reader's snapshot. Raw and RLE planes
+/// use the plane's own span; ZIP planes share one stream and are sliced after
+/// a full-composite inflate under the call's budget.
+[[nodiscard]] Result<std::shared_ptr<const ChannelData>>
+decodeCompositeChannelChecked(std::span<const std::byte> bytes,
+                              const Document& document,
+                              const LazyContext& context, std::int16_t id,
+                              Budget& budget) {
+    if (document.composite == nullptr) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::Malformed,
+            "the document has no merged-image structure; read with "
+            "decodeComposite = true (the file may also have no merged data)",
+            0));
+    }
+    const ImageData& composite = *document.composite;
+    std::size_t plane = 0;
+    for (; plane < composite.channels.size(); ++plane) {
+        if (composite.channels[plane].id == id) {
+            break;
+        }
+    }
+    if (plane == composite.channels.size()) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::Malformed,
+            "the merged image has no channel with id " + std::to_string(id),
+            0));
+    }
+    const Channel& channel = composite.channels[plane];
+    if (channel.data != nullptr) {
+        return channel.data;
+    }
+    if (!context.hasComposite) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::Malformed,
+            "the reader has no recorded merged-image span for this document",
+            0));
+    }
+    const Header& header = document.header;
+    const std::string scope = "composite channel " + std::to_string(id);
+    if (!detail::channelCompressionSupported(channel.depth,
+                                             channel.compression)) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::UnsupportedFeature,
+            "merged composite channel " + std::to_string(channel.id) +
+                " uses " +
+                compressionName(
+                    static_cast<Compression>(channel.compression)) +
+                " compression, which is not defined for " +
+                std::to_string(header.depth) + "-bit samples",
+            channel.dataOffset));
+    }
+#if !PSD_CORE_HAS_ZIP
+    if (channel.compression == 2U || channel.compression == 3U) {
+        const ParseError error =
+            zipNotBuiltError(channel.compression, channel.dataOffset);
+        return Result<std::shared_ptr<const ChannelData>>(
+            Status::failure(error.code(), error.what(), error.offset()));
+    }
+#endif
+    if (!spanInside(bytes, context.compositePayloadOffset,
+                    context.compositePayloadLength)) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::Truncated,
+            "the recorded merged-image span is outside the source bytes",
+            context.compositePayloadOffset));
+    }
+    const std::uint64_t planeBytes = detail::decodedChannelBytes(
+        header.width, header.height, header.depth, channel.dataOffset);
+
+    if (channel.compression == 0U) {
+        const std::uint64_t stored = detail::storedChannelBytes(
+            header.width, header.height, header.depth, channel.dataOffset);
+        if (!spanInside(bytes, channel.dataOffset, stored)) {
+            return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+                ErrorCode::Truncated,
+                "merged image data ends inside channel " +
+                    std::to_string(channel.id),
+                channel.dataOffset));
+        }
+        budget.charge(planeBytes, channel.dataOffset, scope);
+        const auto payload = bytes.subspan(
+            static_cast<std::size_t>(channel.dataOffset),
+            static_cast<std::size_t>(stored));
+        return makeChannelData(
+            header.width, header.height, header.depth,
+            detail::decodeRawChannel(payload, header.width, header.height,
+                                     header.depth, channel.dataOffset,
+                                     nullptr));
+    }
+
+    if (channel.compression == 1U) {
+        const std::uint64_t countEntrySize = header.isPsb() ? 4U : 2U;
+        const std::uint64_t countsBytes =
+            static_cast<std::uint64_t>(header.height) * countEntrySize;
+        const std::uint64_t countsOffset =
+            context.compositePayloadOffset +
+            static_cast<std::uint64_t>(plane) * countsBytes;
+        if (!spanInside(bytes, countsOffset, countsBytes)) {
+            return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+                ErrorCode::Truncated,
+                "merged RLE row-count table for channel " +
+                    std::to_string(channel.id) + " is outside the file",
+                countsOffset));
+        }
+        // Only this plane's count slice is read, so the budget reflects what
+        // the decode actually allocates (the eager path reads all planes).
+        budget.charge(countsBytes, countsOffset, scope);
+        Cursor countCursor(
+            bytes.subspan(static_cast<std::size_t>(countsOffset),
+                          static_cast<std::size_t>(countsBytes)),
+            countsOffset);
+        const auto counts = detail::readRleCounts(
+            countCursor, header.height, header.isPsb(), countsOffset);
+        if (channel.dataOffset == 0U ||
+            channel.dataOffset > static_cast<std::uint64_t>(bytes.size())) {
+            return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+                ErrorCode::Truncated,
+                "merged RLE row data for channel " +
+                    std::to_string(channel.id) + " starts outside the file",
+                channel.dataOffset));
+        }
+        budget.charge(planeBytes, channel.dataOffset, scope);
+        Cursor rowData(
+            bytes.subspan(static_cast<std::size_t>(channel.dataOffset)),
+            channel.dataOffset);
+        std::vector<std::byte> samples = detail::decodeRleRows(
+            rowData, counts, header.width, header.depth, channel.dataOffset,
+            nullptr);
+        if (header.depth == 1U) {
+            samples = detail::unpackBits1(samples, header.width, header.height,
+                                          channel.dataOffset);
+        }
+        return makeChannelData(header.width, header.height, header.depth,
+                               std::move(samples));
+    }
+
+    // ZIP and ZIP with prediction: the merged section is one deflate stream
+    // over all planes (or one stream per plane). Inflate it, then keep only
+    // the requested plane; the budget is charged for the peak, not just the
+    // returned plane.
+#if PSD_CORE_HAS_ZIP
+    const std::uint64_t compositeBytes =
+        checkedMul(planeBytes, header.channels, channel.dataOffset,
+                   "merged composite size");
+    budget.charge(compositeBytes, context.compositePayloadOffset,
+                  "merged composite");
+    const std::span<const std::byte> payload = bytes.subspan(
+        static_cast<std::size_t>(context.compositePayloadOffset),
+        static_cast<std::size_t>(context.compositePayloadLength));
+    std::size_t consumed = 0;
+    std::vector<std::byte> all = detail::decodeZipComposite(
+        payload, header.width, header.height, header.depth, header.channels,
+        channel.compression == 3U, context.compositePayloadOffset, &consumed);
+    if (all.size() != compositeBytes) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::Malformed,
+            "merged composite ZIP decode produced " +
+                std::to_string(all.size()) + " bytes, expected " +
+                std::to_string(compositeBytes),
+            context.compositePayloadOffset));
+    }
+    const auto begin =
+        static_cast<std::ptrdiff_t>(plane * static_cast<std::size_t>(planeBytes));
+    const auto end = static_cast<std::ptrdiff_t>(
+        (plane + 1U) * static_cast<std::size_t>(planeBytes));
+    std::vector<std::byte> planeBytesOut(all.begin() + begin,
+                                         all.begin() + end);
+    return makeChannelData(header.width, header.height, header.depth,
+                           std::move(planeBytesOut));
+#else
+    const ParseError error =
+        zipNotBuiltError(channel.compression, channel.dataOffset);
+    return Result<std::shared_ptr<const ChannelData>>(
+        Status::failure(error.code(), error.what(), error.offset()));
+#endif
+}
+
+} // namespace
+
+Result<Document> read(std::span<const std::byte> bytes,
+                      const ReadOptions& options) {
+    return readDocumentChecked(bytes, options, nullptr);
+}
+
+Result<Document> read(const std::filesystem::path& path,
+                      const ReadOptions& options) {
+    auto buffer = loadFileBytes(path);
+    if (!buffer.ok()) {
+        return Result<Document>(buffer.status());
+    }
+    return read(std::span<const std::byte>(buffer.value()), options);
+}
+
+Result<std::shared_ptr<const ChannelData>>
+decodeChannel(std::span<const std::byte> bytes, const Channel& channel,
+              std::uint64_t memoryBudget) {
+    return decodeChannelChecked(bytes, channel, memoryBudget);
+}
+
+struct Reader::Impl {
+    std::vector<std::byte> bytes;
+    Document document;
+    LazyContext context;
+    std::uint64_t budget = kDefaultMemoryBudget;
+};
+
+Reader::Reader() : impl_(std::make_unique<Impl>()) {}
+
+Reader::Reader(Reader&&) noexcept = default;
+Reader& Reader::operator=(Reader&&) noexcept = default;
+Reader::~Reader() = default;
+
+Result<Reader> Reader::open(std::span<const std::byte> bytes,
+                            const ReadOptions& options) {
+    try {
+        Reader reader;
+        reader.impl_->bytes.assign(bytes.begin(), bytes.end());
+        return finishOpen(reader, options);
+    } catch (const std::bad_alloc&) {
+        return Result<Reader>(Status::failure(
+            ErrorCode::MemoryBudgetExceeded,
+            "cannot copy the source bytes for a lazy reader", 0));
+    } catch (const std::exception& error) {
+        return Result<Reader>(
+            Status::failure(ErrorCode::Malformed, error.what(), 0));
+    }
+}
+
+Result<Reader> Reader::open(const std::filesystem::path& path,
+                            const ReadOptions& options) {
+    auto buffer = loadFileBytes(path);
+    if (!buffer.ok()) {
+        return Result<Reader>(buffer.status());
+    }
+    try {
+        Reader reader;
+        reader.impl_->bytes = std::move(buffer).value();
+        return finishOpen(reader, options);
+    } catch (const std::bad_alloc&) {
+        return Result<Reader>(Status::failure(
+            ErrorCode::MemoryBudgetExceeded,
+            "cannot buffer the source bytes for a lazy reader", 0));
+    } catch (const std::exception& error) {
+        return Result<Reader>(
+            Status::failure(ErrorCode::Malformed, error.what(), 0));
+    }
+}
+
+Result<Reader> Reader::finishOpen(Reader& reader,
+                                  const ReadOptions& options) {
+    ReadOptions lazy = options;
+    lazy.lazyChannels = true;
+    auto document = readDocumentChecked(
+        std::span<const std::byte>(reader.impl_->bytes), lazy,
+        &reader.impl_->context);
+    if (!document.ok()) {
+        return Result<Reader>(document.status());
+    }
+    reader.impl_->document = std::move(document).value();
+    reader.impl_->budget = options.memoryBudget == 0U
+                               ? kDefaultMemoryBudget
+                               : options.memoryBudget;
+    return Result<Reader>(std::move(reader));
+}
+
+const Document& Reader::document() const noexcept {
+    return impl_->document;
+}
+
+const Header& Reader::header() const noexcept {
+    return impl_->document.header;
+}
+
+std::uint64_t Reader::memoryBudget() const noexcept {
+    return impl_->budget;
+}
+
+Result<std::shared_ptr<const ChannelData>>
+Reader::decodeChannel(const Channel& channel,
+                      std::uint64_t memoryBudget) const {
+    try {
+        const std::uint64_t limit =
+            memoryBudget == 0U ? impl_->budget : memoryBudget;
+        Budget budget(limit);
+        return decodeLayerChannelSpan(
+            std::span<const std::byte>(impl_->bytes), channel,
+            impl_->document.header.isPsb(), budget,
+            "channel " + std::to_string(channel.id));
+    } catch (const ParseError& error) {
+        return Result<std::shared_ptr<const ChannelData>>(
+            Status::failure(error.code(), error.what(), error.offset()));
+    } catch (const std::bad_alloc&) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::MemoryBudgetExceeded,
+            "allocation failed while decoding a channel", 0));
+    } catch (const std::exception& error) {
+        return Result<std::shared_ptr<const ChannelData>>(
+            Status::failure(ErrorCode::Malformed, error.what(), 0));
+    }
+}
+
+Result<std::vector<std::shared_ptr<const ChannelData>>>
+Reader::decodeLayer(const Layer& layer, std::uint64_t memoryBudget) const {
+    try {
+        const std::uint64_t limit =
+            memoryBudget == 0U ? impl_->budget : memoryBudget;
+        Budget budget(limit);
+        std::vector<std::shared_ptr<const ChannelData>> result;
+        result.reserve(layer.channels.size());
+        for (const auto& channel : layer.channels) {
+            const auto decoded = decodeLayerChannelSpan(
+                std::span<const std::byte>(impl_->bytes), channel,
+                impl_->document.header.isPsb(), budget,
+                "channel " + std::to_string(channel.id));
+            if (!decoded.ok()) {
+                return Result<std::vector<std::shared_ptr<const ChannelData>>>(
+                    decoded.status());
+            }
+            result.push_back(decoded.value());
+        }
+        return Result<std::vector<std::shared_ptr<const ChannelData>>>(
+            std::move(result));
+    } catch (const ParseError& error) {
+        return Result<std::vector<std::shared_ptr<const ChannelData>>>(
+            Status::failure(error.code(), error.what(), error.offset()));
+    } catch (const std::bad_alloc&) {
+        return Result<std::vector<std::shared_ptr<const ChannelData>>>(
+            Status::failure(ErrorCode::MemoryBudgetExceeded,
+                            "allocation failed while decoding a layer", 0));
+    } catch (const std::exception& error) {
+        return Result<std::vector<std::shared_ptr<const ChannelData>>>(
+            Status::failure(ErrorCode::Malformed, error.what(), 0));
+    }
+}
+
+Result<std::shared_ptr<const ChannelData>>
+Reader::decodeCompositeChannel(std::int16_t id,
+                               std::uint64_t memoryBudget) const {
+    try {
+        const std::uint64_t limit =
+            memoryBudget == 0U ? impl_->budget : memoryBudget;
+        Budget budget(limit);
+        return decodeCompositeChannelChecked(
+            std::span<const std::byte>(impl_->bytes), impl_->document,
+            impl_->context, id, budget);
+    } catch (const ParseError& error) {
+        return Result<std::shared_ptr<const ChannelData>>(
+            Status::failure(error.code(), error.what(), error.offset()));
+    } catch (const std::bad_alloc&) {
+        return Result<std::shared_ptr<const ChannelData>>(Status::failure(
+            ErrorCode::MemoryBudgetExceeded,
+            "allocation failed while decoding the merged composite", 0));
+    } catch (const std::exception& error) {
+        return Result<std::shared_ptr<const ChannelData>>(
+            Status::failure(ErrorCode::Malformed, error.what(), 0));
+    }
 }
 
 } // namespace psd

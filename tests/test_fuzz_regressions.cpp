@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -293,4 +294,156 @@ PSD_TEST(fuzz_writer_depth_limit_matches_reader) {
     CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::UnsupportedFeature),
              static_cast<int>(rejectedResult.status().code));
     CHECK(ctx, rejectedOutput.str().empty());
+}
+
+namespace {
+
+bool lazyCodeIsOneOf(psd::ErrorCode code,
+                     std::initializer_list<psd::ErrorCode> allowed) {
+    for (const auto candidate : allowed) {
+        if (candidate == code) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const psd::Channel* firstLayerChannel(const psd::Document& document) {
+    std::vector<const psd::Layer*> pending;
+    for (const auto& layer : document.layers) {
+        pending.push_back(&layer);
+    }
+    while (!pending.empty()) {
+        const psd::Layer* layer = pending.back();
+        pending.pop_back();
+        if (!layer->channels.empty()) {
+            return &layer->channels.front();
+        }
+        for (const auto& child : layer->children) {
+            pending.push_back(&child);
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+PSD_TEST(fuzz_lazy_read_defers_corrupt_channel_failures) {
+    // A structure read must succeed where only a channel payload is corrupt,
+    // and the decode entry point must then fail without partial data. The eager
+    // read keeps failing exactly as before.
+    psd::ReadOptions lazy;
+    lazy.lazyChannels = true;
+
+    const auto badRle = psdtest::readFixtureBytes("bad_rle.psd");
+    REQUIRE(ctx, !badRle.empty());
+    auto eager = psd::read(std::span<const std::byte>(badRle));
+    REQUIRE(ctx, !eager.ok());
+    auto structure = psd::read(std::span<const std::byte>(badRle), lazy);
+    REQUIRE(ctx, structure.ok());
+    REQUIRE(ctx, structure.value().composite != nullptr);
+    const psd::Channel* composite = structure.value().findCompositeChannel(0);
+    REQUIRE(ctx, composite != nullptr && !composite->decoded());
+
+    auto reader = psd::Reader::open(std::span<const std::byte>(badRle), lazy);
+    REQUIRE(ctx, reader.ok());
+    auto decoded = reader.value().decodeCompositeChannel(0);
+    REQUIRE(ctx, !decoded.ok());
+    CHECK(ctx, lazyCodeIsOneOf(
+                   decoded.status().code,
+                   {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}));
+    CHECK(ctx, !decoded.status().message.empty());
+
+    // The file ends inside the merged RLE row data: the span scan still
+    // completes, and only the decode reports the truncation.
+    const auto truncated =
+        psdtest::readFixtureBytes("truncated_composite.psd");
+    REQUIRE(ctx, !truncated.empty());
+    auto truncatedStructure =
+        psd::read(std::span<const std::byte>(truncated), lazy);
+    REQUIRE(ctx, truncatedStructure.ok());
+    auto truncatedReader =
+        psd::Reader::open(std::span<const std::byte>(truncated), lazy);
+    REQUIRE(ctx, truncatedReader.ok());
+    // The truncation is at the end of the third plane's row data. Lazy decode
+    // isolates it: the first plane is intact and decodes, the last must fail.
+    auto firstPlane = truncatedReader.value().decodeCompositeChannel(0);
+    REQUIRE(ctx, firstPlane.ok());
+    auto truncatedDecode = truncatedReader.value().decodeCompositeChannel(2);
+    REQUIRE(ctx, !truncatedDecode.ok());
+    CHECK(ctx, lazyCodeIsOneOf(
+                   truncatedDecode.status().code,
+                   {psd::ErrorCode::Truncated, psd::ErrorCode::Malformed}));
+
+    // Truncating the layer section is still a structure error, reported by
+    // read() and by Reader::open(), never a crash.
+    const auto truncatedLayers =
+        psdtest::readFixtureBytes("truncated_layers.psd");
+    REQUIRE(ctx, !truncatedLayers.empty());
+    auto layerFailure =
+        psd::read(std::span<const std::byte>(truncatedLayers), lazy);
+    CHECK(ctx, !layerFailure.ok());
+    CHECK(ctx, !layerFailure.status().message.empty());
+    auto layerOpen = psd::Reader::open(
+        std::span<const std::byte>(truncatedLayers), lazy);
+    CHECK(ctx, !layerOpen.ok());
+}
+
+PSD_TEST(fuzz_lazy_decode_rejects_missing_or_truncated_spans) {
+    psd::ReadOptions lazy;
+    lazy.lazyChannels = true;
+    const auto bytes = psdtest::readFixtureBytes("rgb8_rle.psd");
+    REQUIRE(ctx, !bytes.empty());
+    auto document = psd::read(std::span<const std::byte>(bytes), lazy);
+    REQUIRE(ctx, document.ok());
+    const psd::Channel* channel = firstLayerChannel(document.value());
+    REQUIRE(ctx, channel != nullptr && !channel->decoded());
+
+    // A model-constructed channel has no payload span. That is a clean error,
+    // not an attempt to decode at file offset 0.
+    psd::Channel synthetic;
+    synthetic.id = 0;
+    synthetic.compression = 0;
+    synthetic.depth = 8;
+    synthetic.dataLength = 6;
+    auto missing = psd::decodeChannel(std::span<const std::byte>(bytes),
+                                      synthetic);
+    REQUIRE(ctx, !missing.ok());
+    CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::Malformed),
+             static_cast<int>(missing.status().code));
+
+    // A buffer that ends before the recorded payload is reported as
+    // truncated even though the Channel record itself is valid.
+    const auto prefix =
+        std::span<const std::byte>(bytes.data(),
+                                   static_cast<std::size_t>(
+                                       channel->dataOffset));
+    auto cut = psd::decodeChannel(prefix, *channel);
+    REQUIRE(ctx, !cut.ok());
+    CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::Truncated),
+             static_cast<int>(cut.status().code));
+
+    // 1-bit ZIP is unsupported by design: the lazy read leaves the channel
+    // undecoded with a diagnostic, and the decode refuses it instead of
+    // returning empty samples.
+    const auto zipBytes = psdtest::readFixtureBytes("bitmap1_zip.psd");
+    REQUIRE(ctx, !zipBytes.empty());
+    auto zipDocument = psd::read(std::span<const std::byte>(zipBytes), lazy);
+    REQUIRE(ctx, zipDocument.ok());
+    CHECK(ctx, zipDocument.value().diagnostics.count(
+                   psd::DiagnosticCode::UnsupportedCompression) >= 1U);
+    const psd::Channel* zipChannel = firstLayerChannel(zipDocument.value());
+    REQUIRE(ctx, zipChannel != nullptr && !zipChannel->decoded());
+    auto unsupported =
+        psd::decodeChannel(std::span<const std::byte>(zipBytes), *zipChannel);
+    REQUIRE(ctx, !unsupported.ok());
+    CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::UnsupportedFeature),
+             static_cast<int>(unsupported.status().code));
+    CHECK(ctx, unsupported.status().message.find("ZIP") != std::string::npos);
+
+    // The eager path is unchanged: same file, same undecoded channel.
+    auto zipEager = psd::read(std::span<const std::byte>(zipBytes));
+    REQUIRE(ctx, zipEager.ok());
+    const psd::Channel* eagerChannel = firstLayerChannel(zipEager.value());
+    REQUIRE(ctx, eagerChannel != nullptr && !eagerChannel->decoded());
 }
