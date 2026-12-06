@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //
 // ZIP and ZIP-with-prediction channel decode.
-//
 // tests/fixtures/zip_sources.txt records the exact source samples of every
 // generated ZIP fixture in PSD's native big-endian sample order. It is written
 // by tools/generate_fixtures.py from the arrays that are handed to psd-tools,
@@ -9,9 +8,14 @@
 // source image. Dedicated cases below also read individual samples whose row
 // deltas wrap at the sample width, which a decoder that widens the prediction
 // accumulators would get wrong even though it might still inflate cleanly.
+//
+// harness: Catch2 v3 (APPLESS) — psd-core is a Qt-free library, so the
+// cases are plain functions in one process: no event loop, no window.
 #include "fixture_util.h"
 #include "psd/psd.h"
-#include "test_harness.h"
+
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -22,6 +26,8 @@
 #include <string>
 #include <tuple>
 #include <vector>
+
+using psdtest::requireDocument;
 
 #if PSD_CORE_HAS_ZIP
 
@@ -104,31 +110,30 @@ using SourceTable = std::map<SourceKey, SourceSamples>;
            " channel " + std::to_string(channel);
 }
 
-void checkChannel(psdtest::Context& ctx, const std::string& file,
-                  const std::string& layer, const psd::Channel& channel,
-                  const SourceTable& table, std::size_t& checked) {
+void checkChannel(const std::string& file, const std::string& layer,
+                  const psd::Channel& channel, const SourceTable& table,
+                  std::size_t& checked) {
+    INFO(describe(file, layer, channel.id));
     const SourceKey key{file, layer, int(channel.id)};
     const auto found = table.find(key);
     if (found == table.end()) {
-        ctx.fail("no source record for " + describe(file, layer, channel.id),
-                 __FILE__, __LINE__);
+        FAIL_CHECK("no source record for " +
+                   describe(file, layer, channel.id));
         return;
     }
     if (!channel.decoded()) {
-        ctx.fail("channel is not decoded: " +
-                     describe(file, layer, channel.id),
-                 __FILE__, __LINE__);
+        FAIL_CHECK("channel is not decoded: " +
+                   describe(file, layer, channel.id));
         return;
     }
     const psd::ChannelData& data = *channel.data;
-    CHECK_EQ(ctx, data.width, found->second.width);
-    CHECK_EQ(ctx, data.height, found->second.height);
-    CHECK_EQ(ctx, fnv1a64(data.bytes), found->second.hash);
+    CHECK(data.width == found->second.width);
+    CHECK(data.height == found->second.height);
+    CHECK(fnv1a64(data.bytes) == found->second.hash);
     ++checked;
 }
 
-void walkLayers(psdtest::Context& ctx, const std::string& file,
-                const std::vector<psd::Layer>& layers,
+void walkLayers(const std::string& file, const std::vector<psd::Layer>& layers,
                 const SourceTable& table, std::size_t& checked) {
     for (const auto& layer : layers) {
         // Group channel data is undefined; the group test below covers the
@@ -136,24 +141,23 @@ void walkLayers(psdtest::Context& ctx, const std::string& file,
         if (!layer.isGroup()) {
             const std::string name = layer.displayName();
             for (const auto& channel : layer.channels) {
-                checkChannel(ctx, file, name, channel, table, checked);
+                checkChannel(file, name, channel, table, checked);
             }
         }
-        walkLayers(ctx, file, layer.children, table, checked);
+        walkLayers(file, layer.children, table, checked);
     }
 }
 
-void checkFixtureAgainstSources(psdtest::Context& ctx, const std::string& file,
+void checkFixtureAgainstSources(const std::string& file,
                                 const SourceTable& table) {
-    const auto document = psdtest::requireDocument(ctx, file);
-    REQUIRE(ctx, document.has_value());
+    const psd::Document document = requireDocument(file);
 
     std::size_t checked = 0;
-    REQUIRE(ctx, document->composite != nullptr);
-    for (const auto& channel : document->composite->channels) {
-        checkChannel(ctx, file, "", channel, table, checked);
+    REQUIRE(document.composite != nullptr);
+    for (const auto& channel : document.composite->channels) {
+        checkChannel(file, "", channel, table, checked);
     }
-    walkLayers(ctx, file, document->layers, table, checked);
+    walkLayers(file, document.layers, table, checked);
 
     std::size_t expected = 0;
     for (const auto& entry : table) {
@@ -162,380 +166,346 @@ void checkFixtureAgainstSources(psdtest::Context& ctx, const std::string& file,
         }
     }
     if (checked != expected) {
-        ctx.fail(file + ": checked " + std::to_string(checked) + " of " +
-                     std::to_string(expected) +
-                     " recorded channels; a layer or channel is missing",
-                 __FILE__, __LINE__);
+        FAIL_CHECK(file + ": checked " + std::to_string(checked) + " of " +
+                   std::to_string(expected) +
+                   " recorded channels; a layer or channel is missing");
     }
-    CHECK_EQ(ctx, checked, expected);
+    CHECK(checked == expected);
 }
 
 } // namespace
 
-PSD_TEST(zip_fixtures_match_source_samples) {
+TEST_CASE("zip_fixtures_match_source_samples", "[parity]") {
+    // One generated run per fixture, so a mismatch names the file.
     const SourceTable table = loadSourceSamples();
-    REQUIRE(ctx, table.size() >= 60U);
-    const char* files[] = {
-        "zip8_rgb.psd",       "zip8_gray.psd",
-        "zip16_rgb.psd",      "zip16_rgb.psb",
-        "zip16_gray.psd",     "zip32_rgb.psd",
-        "zip32_rgb.psb",      "zip8_group.psd",
-        "zip_composite_per_plane.psd",
-        "zip_composite_per_plane_pred.psd",
-    };
-    for (const char* file : files) {
-        checkFixtureAgainstSources(ctx, file, table);
+    REQUIRE(table.size() >= 60U);
+    const std::string file = GENERATE(
+        as<std::string>{}, "zip8_rgb.psd", "zip8_gray.psd", "zip16_rgb.psd",
+        "zip16_rgb.psb", "zip16_gray.psd", "zip32_rgb.psd", "zip32_rgb.psb",
+        "zip8_group.psd", "zip_composite_per_plane.psd",
+        "zip_composite_per_plane_pred.psd");
+    INFO("fixture: " << file);
+    checkFixtureAgainstSources(file, table);
+}
+
+TEST_CASE("zip_fixture_compressions", "[unit]") {
+    auto [file, composite, firstLayer, predictedLayer] =
+        GENERATE(table<std::string, int, int, int>({
+            {"zip8_rgb.psd", 2, 2, 3},
+            {"zip8_gray.psd", 3, 2, 3},
+            {"zip16_rgb.psd", 3, 2, 3},
+            {"zip16_rgb.psb", 3, 2, 3},
+            {"zip16_gray.psd", 2, 2, 3},
+            {"zip32_rgb.psd", 3, 2, 3},
+            {"zip32_rgb.psb", 2, 2, 3},
+        }));
+    INFO("fixture: " << file);
+    const psd::Document document = requireDocument(file);
+    REQUIRE(document.composite != nullptr);
+    CHECK(document.composite->compression == composite);
+    const psd::Layer* zipped = findLayer(document.layers, "Zip");
+    const psd::Layer* predicted = findLayer(document.layers, "ZipPred");
+    REQUIRE(zipped != nullptr);
+    REQUIRE(predicted != nullptr);
+    for (const auto& channel : zipped->channels) {
+        CHECK(channel.compression == firstLayer);
+        CHECK(channel.decoded());
+    }
+    for (const auto& channel : predicted->channels) {
+        if (channel.id == -2 || channel.id == -3) {
+            // A mask channel carries its own writer-selected compression
+            // (the 8-bit fixture's ZIP mask is checked separately).
+            continue;
+        }
+        CHECK(channel.compression == predictedLayer);
+        CHECK(channel.decoded());
     }
 }
 
-PSD_TEST(zip_fixture_compressions) {
-    struct Case {
-        const char* file;
-        std::uint16_t composite;
-        std::uint16_t firstLayer;
-        std::uint16_t predictedLayer;
-    };
-    const Case cases[] = {
-        {"zip8_rgb.psd", 2, 2, 3},
-        {"zip8_gray.psd", 3, 2, 3},
-        {"zip16_rgb.psd", 3, 2, 3},
-        {"zip16_rgb.psb", 3, 2, 3},
-        {"zip16_gray.psd", 2, 2, 3},
-        {"zip32_rgb.psd", 3, 2, 3},
-        {"zip32_rgb.psb", 2, 2, 3},
-    };
-    for (const auto& testCase : cases) {
-        const auto document = psdtest::requireDocument(ctx, testCase.file);
-        REQUIRE(ctx, document.has_value());
-        REQUIRE(ctx, document->composite != nullptr);
-        CHECK_EQ(ctx, document->composite->compression, testCase.composite);
-        const psd::Layer* zipped = findLayer(document->layers, "Zip");
-        const psd::Layer* predicted = findLayer(document->layers, "ZipPred");
-        REQUIRE(ctx, zipped != nullptr);
-        REQUIRE(ctx, predicted != nullptr);
-        for (const auto& channel : zipped->channels) {
-            CHECK_EQ(ctx, channel.compression, testCase.firstLayer);
-            CHECK(ctx, channel.decoded());
-        }
-        for (const auto& channel : predicted->channels) {
-            if (channel.id == -2 || channel.id == -3) {
-                // A mask channel carries its own writer-selected compression
-                // (the 8-bit fixture's ZIP mask is checked separately).
-                continue;
-            }
-            CHECK_EQ(ctx, channel.compression, testCase.predictedLayer);
-            CHECK(ctx, channel.decoded());
-        }
-    }
-}
-
-PSD_TEST(zip_composite_is_decoded) {
+TEST_CASE("zip_composite_is_decoded", "[unit]") {
     // The 0.1.0 corpus fixture: a 4 x 3 RGB document whose merged image is a
     // single zlib stream of solid (11, 22, 33) pixels.
-    auto document = psdtest::requireDocument(ctx, "zip_composite.psd");
-    REQUIRE(ctx, document.has_value());
-    REQUIRE(ctx, document->composite != nullptr);
-    CHECK_EQ(ctx, document->composite->compression, 2);
-    REQUIRE(ctx, document->composite->channels.size() == 3U);
-    const auto* red = document->composite->find(0);
-    const auto* green = document->composite->find(1);
-    const auto* blue = document->composite->find(2);
-    REQUIRE(ctx, red != nullptr && green != nullptr && blue != nullptr);
-    REQUIRE(ctx, red->decoded() && green->decoded() && blue->decoded());
+    const psd::Document document = requireDocument("zip_composite.psd");
+    REQUIRE(document.composite != nullptr);
+    CHECK(document.composite->compression == 2);
+    REQUIRE(document.composite->channels.size() == 3U);
+    const auto* red = document.composite->find(0);
+    const auto* green = document.composite->find(1);
+    const auto* blue = document.composite->find(2);
+    REQUIRE((red != nullptr && green != nullptr && blue != nullptr));
+    REQUIRE((red->decoded() && green->decoded() && blue->decoded()));
     for (std::uint32_t y = 0; y < 3; ++y) {
         for (std::uint32_t x = 0; x < 4; ++x) {
-            CHECK_EQ(ctx, red->data->sample8(x, y), 11);
-            CHECK_EQ(ctx, green->data->sample8(x, y), 22);
-            CHECK_EQ(ctx, blue->data->sample8(x, y), 33);
+            CHECK(red->data->sample8(x, y) == 11);
+            CHECK(green->data->sample8(x, y) == 22);
+            CHECK(blue->data->sample8(x, y) == 33);
         }
     }
-    CHECK_EQ(ctx, document->diagnostics.count(
-                     psd::DiagnosticCode::UnsupportedCompression),
-             0U);
+    CHECK(document.diagnostics.count(
+              psd::DiagnosticCode::UnsupportedCompression) == 0U);
 }
 
-PSD_TEST(zip_layer_fixture_is_decoded) {
+TEST_CASE("zip_layer_fixture_is_decoded", "[unit]") {
     // zip_layer.psd predates this slice: one ZIP and one ZIP-with-prediction
     // layer, both flat 40/0/0 RGB. The prediction layer's channels are
     // compression 3 at depth 8, the case that decodes as a per-byte delta.
-    auto document = psdtest::requireDocument(ctx, "zip_layer.psd");
-    REQUIRE(ctx, document.has_value());
-    REQUIRE(ctx, document->layers.size() == 2U);
-    for (const auto& layer : document->layers) {
+    const psd::Document document = requireDocument("zip_layer.psd");
+    REQUIRE(document.layers.size() == 2U);
+    for (const auto& layer : document.layers) {
         const auto* red = findChannel(layer, 0);
         const auto* green = findChannel(layer, 1);
         const auto* blue = findChannel(layer, 2);
-        REQUIRE(ctx, red != nullptr && green != nullptr && blue != nullptr);
-        REQUIRE(ctx, red->decoded() && green->decoded() && blue->decoded());
+        REQUIRE((red != nullptr && green != nullptr && blue != nullptr));
+        REQUIRE((red->decoded() && green->decoded() && blue->decoded()));
         for (std::uint32_t y = 0; y < 3; ++y) {
             for (std::uint32_t x = 0; x < 4; ++x) {
-                CHECK_EQ(ctx, red->data->sample8(x, y), 40);
-                CHECK_EQ(ctx, green->data->sample8(x, y), 0);
-                CHECK_EQ(ctx, blue->data->sample8(x, y), 0);
+                CHECK(red->data->sample8(x, y) == 40);
+                CHECK(green->data->sample8(x, y) == 0);
+                CHECK(blue->data->sample8(x, y) == 0);
             }
         }
     }
-    CHECK_EQ(ctx, document->diagnostics.count(
-                     psd::DiagnosticCode::UnsupportedCompression),
-             0U);
+    CHECK(document.diagnostics.count(
+              psd::DiagnosticCode::UnsupportedCompression) == 0U);
 }
 
-PSD_TEST(zip_prediction_wraps_at_sample_width) {
+TEST_CASE("zip_prediction_wraps_at_sample_width", "[unit]") {
     // zip16_rgb.psd layer "ZipPred" red plane is
     // ((x * 30001 + y * 1103 + seed * 7919) % 65536) with seed 4, so the row
     // delta wraps between x = 1 and x = 2.
-    auto document16 = psdtest::requireDocument(ctx, "zip16_rgb.psd");
-    REQUIRE(ctx, document16.has_value());
-    const psd::Layer* predicted16 = findLayer(document16->layers, "ZipPred");
-    REQUIRE(ctx, predicted16 != nullptr);
+    const psd::Document document16 = requireDocument("zip16_rgb.psd");
+    const psd::Layer* predicted16 = findLayer(document16.layers, "ZipPred");
+    REQUIRE(predicted16 != nullptr);
     const psd::Channel* red16 = findChannel(*predicted16, 0);
-    REQUIRE(ctx, red16 != nullptr && red16->decoded());
-    CHECK_EQ(ctx, red16->data->sample16(0, 0), 31676);
-    CHECK_EQ(ctx, red16->data->sample16(1, 0), 61677);
-    CHECK_EQ(ctx, red16->data->sample16(2, 0), 26142);
-    CHECK_EQ(ctx, red16->data->sample16(3, 0), 56143);
-    CHECK_EQ(ctx, red16->data->sample16(0, 1), 32779);
+    REQUIRE((red16 != nullptr && red16->decoded()));
+    CHECK(red16->data->sample16(0, 0) == 31676);
+    CHECK(red16->data->sample16(1, 0) == 61677);
+    CHECK(red16->data->sample16(2, 0) == 26142);
+    CHECK(red16->data->sample16(3, 0) == 56143);
+    CHECK(red16->data->sample16(0, 1) == 32779);
 
     // The 8-bit predicted layer wraps at 256.
-    auto document8 = psdtest::requireDocument(ctx, "zip8_rgb.psd");
-    REQUIRE(ctx, document8.has_value());
-    const psd::Layer* predicted8 = findLayer(document8->layers, "ZipPred");
-    REQUIRE(ctx, predicted8 != nullptr);
+    const psd::Document document8 = requireDocument("zip8_rgb.psd");
+    const psd::Layer* predicted8 = findLayer(document8.layers, "ZipPred");
+    REQUIRE(predicted8 != nullptr);
     const psd::Channel* red8 = findChannel(*predicted8, 0);
-    REQUIRE(ctx, red8 != nullptr && red8->decoded());
-    CHECK_EQ(ctx, red8->data->sample8(0, 0), 212);
-    CHECK_EQ(ctx, red8->data->sample8(1, 0), 53);
-    CHECK_EQ(ctx, red8->data->sample8(2, 0), 150);
-    CHECK_EQ(ctx, red8->data->sample8(3, 0), 247);
+    REQUIRE((red8 != nullptr && red8->decoded()));
+    CHECK(red8->data->sample8(0, 0) == 212);
+    CHECK(red8->data->sample8(1, 0) == 53);
+    CHECK(red8->data->sample8(2, 0) == 150);
+    CHECK(red8->data->sample8(3, 0) == 247);
 
     // 32-bit prediction sums the row's bytes across four de-interleaved byte
     // planes; the recovered samples are exact binary32 values.
-    auto document32 = psdtest::requireDocument(ctx, "zip32_rgb.psd");
-    REQUIRE(ctx, document32.has_value());
-    const psd::Layer* predicted32 = findLayer(document32->layers, "ZipPred");
-    REQUIRE(ctx, predicted32 != nullptr);
+    const psd::Document document32 = requireDocument("zip32_rgb.psd");
+    const psd::Layer* predicted32 = findLayer(document32.layers, "ZipPred");
+    REQUIRE(predicted32 != nullptr);
     const psd::Channel* red32 = findChannel(*predicted32, 0);
-    REQUIRE(ctx, red32 != nullptr && red32->decoded());
-    CHECK_EQ(ctx, red32->data->sampleFloat(0, 0), 0.34375F);
-    CHECK_EQ(ctx, red32->data->sampleFloat(1, 0), 0.5F);
-    CHECK_EQ(ctx, red32->data->sampleFloat(2, 0), 0.65625F);
-    CHECK_EQ(ctx, red32->data->sampleFloat(3, 0), 0.8125F);
+    REQUIRE((red32 != nullptr && red32->decoded()));
+    CHECK(red32->data->sampleFloat(0, 0) == 0.34375F);
+    CHECK(red32->data->sampleFloat(1, 0) == 0.5F);
+    CHECK(red32->data->sampleFloat(2, 0) == 0.65625F);
+    CHECK(red32->data->sampleFloat(3, 0) == 0.8125F);
 }
 
-PSD_TEST(zip_group_records_without_samples_are_tolerated) {
+TEST_CASE("zip_group_records_without_samples_are_tolerated", "[unit]") {
     // Photoshop stores the document's layer compression in group records even
     // though a group has no channel data. The empty payload must decode to a
     // zero-sized channel, not fail the read or demand a zlib stream.
-    auto document = psdtest::requireDocument(ctx, "zip8_group.psd");
-    REQUIRE(ctx, document.has_value());
-    REQUIRE(ctx, document->layers.size() == 1U);
-    const psd::Layer& group = document->layers[0];
-    REQUIRE(ctx, group.isGroup());
-    CHECK(ctx, group.divider == psd::SectionDivider::OpenFolder);
-    REQUIRE(ctx, !group.channels.empty());
+    const psd::Document document = requireDocument("zip8_group.psd");
+    REQUIRE(document.layers.size() == 1U);
+    const psd::Layer& group = document.layers[0];
+    REQUIRE(group.isGroup());
+    CHECK(group.divider == psd::SectionDivider::OpenFolder);
+    REQUIRE(!group.channels.empty());
     for (const auto& channel : group.channels) {
-        CHECK_EQ(ctx, channel.compression, 3);
-        REQUIRE(ctx, channel.decoded());
-        CHECK(ctx, channel.data->bytes.empty());
-        CHECK_EQ(ctx, channel.data->width, 0U);
-        CHECK_EQ(ctx, channel.data->height, 0U);
+        CHECK(channel.compression == 3);
+        REQUIRE(channel.decoded());
+        CHECK(channel.data->bytes.empty());
+        CHECK(channel.data->width == 0U);
+        CHECK(channel.data->height == 0U);
     }
-    REQUIRE(ctx, group.groupSection.has_value());
+    REQUIRE(group.groupSection.has_value());
     for (const auto& channel : group.groupSection->channels) {
-        CHECK_EQ(ctx, channel.compression, 3);
-        REQUIRE(ctx, channel.decoded());
-        CHECK(ctx, channel.data->bytes.empty());
+        CHECK(channel.compression == 3);
+        REQUIRE(channel.decoded());
+        CHECK(channel.data->bytes.empty());
     }
-    const psd::Layer* layer = findLayer(document->layers, "Zip");
-    REQUIRE(ctx, layer != nullptr);
+    const psd::Layer* layer = findLayer(document.layers, "Zip");
+    REQUIRE(layer != nullptr);
     const psd::Channel* red = findChannel(*layer, 0);
-    REQUIRE(ctx, red != nullptr && red->decoded());
-    CHECK_EQ(ctx, red->data->sample8(0, 0), 159);
-    CHECK_EQ(ctx, red->data->sample8(1, 0), 0);
+    REQUIRE((red != nullptr && red->decoded()));
+    CHECK(red->data->sample8(0, 0) == 159);
+    CHECK(red->data->sample8(1, 0) == 0);
 }
 
-PSD_TEST(zip_layer_mask_is_decoded) {
-    auto document = psdtest::requireDocument(ctx, "zip8_rgb.psd");
-    REQUIRE(ctx, document.has_value());
-    const psd::Layer* layer = findLayer(document->layers, "ZipPred");
-    REQUIRE(ctx, layer != nullptr);
-    REQUIRE(ctx, layer->mask.has_value());
-    CHECK_EQ(ctx, layer->mask->rect.width(), 3);
-    CHECK_EQ(ctx, layer->mask->rect.height(), 2);
+TEST_CASE("zip_layer_mask_is_decoded", "[unit]") {
+    const psd::Document document = requireDocument("zip8_rgb.psd");
+    const psd::Layer* layer = findLayer(document.layers, "ZipPred");
+    REQUIRE(layer != nullptr);
+    REQUIRE(layer->mask.has_value());
+    CHECK(layer->mask->rect.width() == 3);
+    CHECK(layer->mask->rect.height() == 2);
     const psd::Channel* mask = findChannel(*layer, -2);
-    REQUIRE(ctx, mask != nullptr);
-    CHECK_EQ(ctx, mask->compression, 2);
-    REQUIRE(ctx, mask->decoded());
-    CHECK_EQ(ctx, mask->data->width, 3U);
-    CHECK_EQ(ctx, mask->data->height, 2U);
+    REQUIRE(mask != nullptr);
+    CHECK(mask->compression == 2);
+    REQUIRE(mask->decoded());
+    CHECK(mask->data->width == 3U);
+    CHECK(mask->data->height == 2U);
     const std::uint8_t expected[2][3] = {{0, 96, 192}, {255, 128, 64}};
     for (std::uint32_t y = 0; y < 2; ++y) {
         for (std::uint32_t x = 0; x < 3; ++x) {
-            CHECK_EQ(ctx, mask->data->sample8(x, y), expected[y][x]);
+            CHECK(mask->data->sample8(x, y) == expected[y][x]);
         }
     }
 }
 
-PSD_TEST(zip_composite_per_plane_framing) {
+TEST_CASE("zip_composite_per_plane_framing", "[unit]") {
     // The merged section here stores one zlib stream per plane instead of one
     // stream for every plane. Both framings must decode identically.
-    auto document = psdtest::requireDocument(ctx, "zip_composite_per_plane.psd");
-    REQUIRE(ctx, document.has_value());
-    REQUIRE(ctx, document->composite != nullptr);
-    CHECK_EQ(ctx, document->composite->compression, 2);
-    const auto* red = document->composite->find(0);
-    const auto* green = document->composite->find(1);
-    const auto* blue = document->composite->find(2);
-    REQUIRE(ctx, red != nullptr && green != nullptr && blue != nullptr);
-    REQUIRE(ctx, red->decoded() && green->decoded() && blue->decoded());
-    CHECK_EQ(ctx, red->data->sample8(0, 0), 108);
-    CHECK_EQ(ctx, green->data->sample8(0, 0), 161);
-    CHECK_EQ(ctx, blue->data->sample8(0, 0), 214);
-    CHECK_EQ(ctx, red->data->sample8(4, 2), (4 * 97 + 2 * 31 + 60 * 53) % 256);
+    const psd::Document document =
+        requireDocument("zip_composite_per_plane.psd");
+    REQUIRE(document.composite != nullptr);
+    CHECK(document.composite->compression == 2);
+    const auto* red = document.composite->find(0);
+    const auto* green = document.composite->find(1);
+    const auto* blue = document.composite->find(2);
+    REQUIRE((red != nullptr && green != nullptr && blue != nullptr));
+    REQUIRE((red->decoded() && green->decoded() && blue->decoded()));
+    CHECK(red->data->sample8(0, 0) == 108);
+    CHECK(green->data->sample8(0, 0) == 161);
+    CHECK(blue->data->sample8(0, 0) == 214);
+    CHECK(red->data->sample8(4, 2) == (4 * 97 + 2 * 31 + 60 * 53) % 256);
 
-    auto predicted =
-        psdtest::requireDocument(ctx, "zip_composite_per_plane_pred.psd");
-    REQUIRE(ctx, predicted.has_value());
-    REQUIRE(ctx, predicted->composite != nullptr);
-    CHECK_EQ(ctx, predicted->composite->compression, 3);
-    const auto* predRed = predicted->composite->find(0);
-    REQUIRE(ctx, predRed != nullptr && predRed->decoded());
-    CHECK_EQ(ctx, predRed->data->sample16(0, 0), 16388);
-    CHECK_EQ(ctx, predRed->data->sample16(1, 0), 46389);
-    CHECK_EQ(ctx, predRed->data->sample16(2, 0), 10854);
+    const psd::Document predicted =
+        requireDocument("zip_composite_per_plane_pred.psd");
+    REQUIRE(predicted.composite != nullptr);
+    CHECK(predicted.composite->compression == 3);
+    const auto* predRed = predicted.composite->find(0);
+    REQUIRE((predRed != nullptr && predRed->decoded()));
+    CHECK(predRed->data->sample16(0, 0) == 16388);
+    CHECK(predRed->data->sample16(1, 0) == 46389);
+    CHECK(predRed->data->sample16(2, 0) == 10854);
 }
 
-PSD_TEST(zip_corrupt_streams_fail_with_diagnostics) {
-    struct Case {
-        const char* file;
-        psd::ErrorCode code;
-        const char* messagePart;
-    };
-    const Case cases[] = {
-        {"bad_zip_layer_stream.psd", psd::ErrorCode::Malformed,
-         "channel ZIP data"},
-        {"short_zip_layer.psd", psd::ErrorCode::Truncated, "channel ZIP data"},
-        {"oversized_zip_layer.psd", psd::ErrorCode::Malformed, "declared"},
-        {"truncated_zip_composite.psd", psd::ErrorCode::Truncated,
-         "merged composite ZIP"},
-        {"corrupt_zip_composite.psd", psd::ErrorCode::Malformed,
-         "merged composite ZIP"},
-        {"oversized_zip_composite.psd", psd::ErrorCode::Malformed, "declared"},
-    };
-    for (const auto& testCase : cases) {
-        auto status = psdtest::requireFailure(ctx, testCase.file);
-        REQUIRE(ctx, status.has_value());
-        CHECK_EQ(ctx, static_cast<int>(status->code),
-                 static_cast<int>(testCase.code));
-        CHECK(ctx, status->message.find(testCase.messagePart) !=
-                       std::string::npos);
-        CHECK(ctx, status->offset != 0U);
-    }
+TEST_CASE("zip_corrupt_streams_fail_with_diagnostics", "[unit]") {
+    auto [file, code, messagePart] =
+        GENERATE(table<std::string, int, std::string>({
+            {"bad_zip_layer_stream.psd",
+             static_cast<int>(psd::ErrorCode::Malformed), "channel ZIP data"},
+            {"short_zip_layer.psd",
+             static_cast<int>(psd::ErrorCode::Truncated), "channel ZIP data"},
+            {"oversized_zip_layer.psd",
+             static_cast<int>(psd::ErrorCode::Malformed), "declared"},
+            {"truncated_zip_composite.psd",
+             static_cast<int>(psd::ErrorCode::Truncated),
+             "merged composite ZIP"},
+            {"corrupt_zip_composite.psd",
+             static_cast<int>(psd::ErrorCode::Malformed),
+             "merged composite ZIP"},
+            {"oversized_zip_composite.psd",
+             static_cast<int>(psd::ErrorCode::Malformed), "declared"},
+        }));
+    INFO("fixture: " << file);
+    const psd::Status status = psdtest::requireFailure(file);
+    CHECK(static_cast<int>(status.code) == code);
+    CHECK_THAT(status.message, Catch::Matchers::ContainsSubstring(messagePart));
+    CHECK(status.offset != 0U);
 }
 
-PSD_TEST(zip_truncation_never_returns_partial_channels) {
+TEST_CASE("zip_truncation_never_returns_partial_channels", "[unit]") {
     const auto full = psdtest::readFixtureBytes("zip_composite.psd");
-    REQUIRE(ctx, !full.empty());
-    for (std::size_t keep : {std::size_t{140}, std::size_t{145},
-                             std::size_t{148}}) {
-        const auto result = psd::read(
-            std::span<const std::byte>(full.data(), std::min(keep, full.size())));
-        CHECK(ctx, !result.ok());
-        if (!result.ok()) {
-            CHECK(ctx, result.status().code == psd::ErrorCode::Truncated ||
-                           result.status().code == psd::ErrorCode::Malformed);
-        }
-    }
+    REQUIRE(!full.empty());
+    const std::size_t keep = GENERATE(std::size_t{140}, std::size_t{145},
+                                      std::size_t{148});
+    INFO("keep: " << keep << " bytes");
+    const auto result = psd::read(
+        std::span<const std::byte>(full.data(), std::min(keep, full.size())));
+    REQUIRE(!result.ok());
+    CHECK((result.status().code == psd::ErrorCode::Truncated ||
+           result.status().code == psd::ErrorCode::Malformed));
 }
 
-PSD_TEST(zip_trailing_bytes_are_reported) {
+TEST_CASE("zip_trailing_bytes_are_reported", "[unit]") {
     auto bytes = psdtest::readFixtureBytes("zip_composite.psd");
-    REQUIRE(ctx, !bytes.empty());
+    REQUIRE(!bytes.empty());
     bytes.insert(bytes.end(), 3, std::byte{0});
     auto result = psd::read(std::span<const std::byte>(bytes));
-    REQUIRE(ctx, result.ok());
+    REQUIRE(result.ok());
     const auto& document = result.value();
-    REQUIRE(ctx, document.composite != nullptr);
+    REQUIRE(document.composite != nullptr);
     const auto* red = document.composite->find(0);
-    REQUIRE(ctx, red != nullptr && red->decoded());
-    CHECK_EQ(ctx, red->data->sample8(0, 0), 11);
-    CHECK(ctx, document.diagnostics.count(
-                   psd::DiagnosticCode::TrailingBytes) >= 1U);
+    REQUIRE((red != nullptr && red->decoded()));
+    CHECK(red->data->sample8(0, 0) == 11);
+    CHECK(document.diagnostics.count(psd::DiagnosticCode::TrailingBytes) >=
+          1U);
 }
 
-PSD_TEST(zip_respects_decode_options_and_budget) {
+TEST_CASE("zip_respects_decode_options_and_budget", "[unit]") {
     psd::ReadOptions noChannels;
     noChannels.decodeChannels = false;
-    auto document = psdtest::requireDocument(ctx, "zip16_rgb.psd", noChannels);
-    REQUIRE(ctx, document.has_value());
-    REQUIRE(ctx, document->composite != nullptr);
-    const psd::Channel* compositeRed = document->composite->find(0);
-    REQUIRE(ctx, compositeRed != nullptr);
-    CHECK(ctx, compositeRed->decoded());
-    const psd::Layer* layer = findLayer(document->layers, "Zip");
-    REQUIRE(ctx, layer != nullptr);
+    const psd::Document document = requireDocument("zip16_rgb.psd", noChannels);
+    REQUIRE(document.composite != nullptr);
+    const psd::Channel* compositeRed = document.composite->find(0);
+    REQUIRE(compositeRed != nullptr);
+    CHECK(compositeRed->decoded());
+    const psd::Layer* layer = findLayer(document.layers, "Zip");
+    REQUIRE(layer != nullptr);
     for (const auto& channel : layer->channels) {
-        CHECK(ctx, !channel.decoded());
+        CHECK(!channel.decoded());
     }
 
     psd::ReadOptions noComposite;
     noComposite.decodeComposite = false;
-    auto document2 = psdtest::requireDocument(ctx, "zip16_rgb.psd", noComposite);
-    REQUIRE(ctx, document2.has_value());
-    CHECK(ctx, document2->composite == nullptr);
-    const psd::Layer* layer2 = findLayer(document2->layers, "Zip");
-    REQUIRE(ctx, layer2 != nullptr);
+    const psd::Document document2 =
+        requireDocument("zip16_rgb.psd", noComposite);
+    CHECK(document2.composite == nullptr);
+    const psd::Layer* layer2 = findLayer(document2.layers, "Zip");
+    REQUIRE(layer2 != nullptr);
     const psd::Channel* decoded = findChannel(*layer2, 0);
-    REQUIRE(ctx, decoded != nullptr);
-    CHECK(ctx, decoded->decoded());
+    REQUIRE(decoded != nullptr);
+    CHECK(decoded->decoded());
 
     psd::ReadOptions tight;
     tight.memoryBudget = 256;
     auto failure = psd::read(psdtest::fixturePath("zip16_rgb.psd"), tight);
-    CHECK(ctx, !failure.ok());
-    CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::MemoryBudgetExceeded),
-             static_cast<int>(failure.status().code));
+    CHECK(!failure.ok());
+    CHECK(static_cast<int>(psd::ErrorCode::MemoryBudgetExceeded) ==
+          static_cast<int>(failure.status().code));
 }
 
 #else // !PSD_CORE_HAS_ZIP
 
-PSD_TEST(zip_channels_report_unsupported_feature) {
+TEST_CASE("zip_channels_report_unsupported_feature", "[unit]") {
     // A build without zlib must not silently return undecoded channels for a
     // ZIP-compressed document: the read fails and the message names the
     // configure option that would enable ZIP decoding.
-    const char* files[] = {
-        "zip8_rgb.psd",         "zip8_gray.psd",
-        "zip16_rgb.psd",        "zip16_rgb.psb",
-        "zip16_gray.psd",       "zip32_rgb.psd",
-        "zip32_rgb.psb",        "zip8_group.psd",
-        "zip_layer.psd",        "zip_composite.psd",
-        "zip_composite_per_plane.psd",
-        "zip_composite_per_plane_pred.psd",
-    };
-    for (const char* file : files) {
-        auto status = psdtest::requireFailure(ctx, file);
-        REQUIRE(ctx, status.has_value());
-        CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::UnsupportedFeature),
-                 static_cast<int>(status->code));
-        CHECK(ctx, status->message.find("PSD_CORE_ENABLE_ZIP") !=
-                       std::string::npos);
-    }
+    const std::string file = GENERATE(
+        as<std::string>{}, "zip8_rgb.psd", "zip8_gray.psd", "zip16_rgb.psd",
+        "zip16_rgb.psb", "zip16_gray.psd", "zip32_rgb.psd", "zip32_rgb.psb",
+        "zip8_group.psd", "zip_layer.psd", "zip_composite.psd",
+        "zip_composite_per_plane.psd", "zip_composite_per_plane_pred.psd");
+    INFO("fixture: " << file);
+    const psd::Status status = psdtest::requireFailure(file);
+    CHECK(static_cast<int>(psd::ErrorCode::UnsupportedFeature) ==
+          static_cast<int>(status.code));
+    CHECK_THAT(status.message,
+               Catch::Matchers::ContainsSubstring("PSD_CORE_ENABLE_ZIP"));
 }
 
-PSD_TEST(zip_channels_can_still_be_skipped) {
+TEST_CASE("zip_channels_can_still_be_skipped", "[unit]") {
     // A structure-only read never touches a compressed channel, so a no-zlib
     // build can still expose the layer tree of a ZIP document.
     psd::ReadOptions structureOnly;
     structureOnly.decodeChannels = false;
     structureOnly.decodeComposite = false;
-    auto document =
-        psdtest::requireDocument(ctx, "zip16_rgb.psd", structureOnly);
-    REQUIRE(ctx, document.has_value());
-    CHECK(ctx, document->layers.size() >= 2U);
-    CHECK(ctx, document->composite == nullptr);
-    for (const auto& layer : document->layers) {
+    const psd::Document document =
+        psdtest::requireDocument("zip16_rgb.psd", structureOnly);
+    CHECK(document.layers.size() >= 2U);
+    CHECK(document.composite == nullptr);
+    for (const auto& layer : document.layers) {
         for (const auto& channel : layer.channels) {
-            CHECK(ctx, !channel.decoded());
+            CHECK(!channel.decoded());
         }
     }
 
@@ -544,9 +514,9 @@ PSD_TEST(zip_channels_can_still_be_skipped) {
     psd::ReadOptions noChannels;
     noChannels.decodeChannels = false;
     auto failure = psd::read(psdtest::fixturePath("zip16_rgb.psd"), noChannels);
-    CHECK(ctx, !failure.ok());
-    CHECK_EQ(ctx, static_cast<int>(psd::ErrorCode::UnsupportedFeature),
-             static_cast<int>(failure.status().code));
+    CHECK(!failure.ok());
+    CHECK(static_cast<int>(psd::ErrorCode::UnsupportedFeature) ==
+          static_cast<int>(failure.status().code));
 }
 
 #endif // PSD_CORE_HAS_ZIP
