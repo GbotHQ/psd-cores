@@ -244,27 +244,9 @@ if(PSD_CORE_BUILD_TESTS)
     if(PSD_CORE_TOP_LEVEL)
         enable_testing()
     endif()
-    add_executable(psd-core-tests
-        tests/test_main.cpp
-        tests/test_model.cpp
-        tests/test_reader_structure.cpp
-        tests/test_reader_pixels.cpp
-        tests/test_reader_errors.cpp
-        tests/test_fuzz_regressions.cpp
-        tests/test_zip.cpp
-        tests/test_color_modes.cpp
-        tests/test_ae_parity.cpp
-        tests/test_writer.cpp
-        tests/test_writer_breadth.cpp
-        tests/test_writer_roundtrip.cpp)
-    target_link_libraries(psd-core-tests PRIVATE psd-core)
-    target_compile_features(psd-core-tests PRIVATE cxx_std_20)
-    target_compile_definitions(psd-core-tests PRIVATE
-        PSD_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
-        PSD_TEST_EXPECTED_VERSION="${PROJECT_VERSION}"
-        PSD_CORE_HAS_ZIP=${PSD_CORE_ZIP_DEFINE})
-    psd_core_enable_warnings(psd-core-tests)
-    add_test(NAME psd-core-tests COMMAND psd-core-tests)
+    # The suite is Catch2 v3 (test-only, PRIVATE) with one ctest entry per
+    # TEST_CASE; see tests/CMakeLists.txt.
+    add_subdirectory(tests)
 endif()
 
 if(PSD_CORE_BUILD_FUZZERS)

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-//
 // No-regression corpus for the files AnimeEffects' loader accepts.
-//
 // AnimeEffects imports PSD version 1, RGB, 8-bit documents with raw or RLE
 // channels, layered, flattened, or masked (see
 // /home/gambot/dev/.agent-work/briefs/psd-animeeffects-parity.md). This test
@@ -11,13 +9,18 @@
 // rectangles/defaults/flags (including the real-mask fields), and the FNV-1a
 // hash of every layer, mask, and composite channel in the bytes psd-core
 // exposes. A mismatch is reported per field, not as a pass/fail guess.
-//
 // A group is one Layer built from the closing record (rect and serialized
 // index) with the opening bounding record in groupSection, so both records'
 // fields round-trip and the group rectangle is compared like any other.
+// Each case sweeps the whole corpus in one run rather than generating one run
+// per file: its contract includes the corpus-level floors (at least six files,
+// at least 35 lazily decoded channels), and every failure message already names
+// the file, layer, and channel it came from.
+//
+// harness: Catch2 v3 (APPLESS) — psd-core is a Qt-free library, so the
+// cases are plain functions in one process: no event loop, no window.
 #include "fixture_util.h"
 #include "psd/psd.h"
-#include "test_harness.h"
 
 #include <cstdint>
 #include <fstream>
@@ -81,7 +84,8 @@ struct ChannelRecord {
 struct Corpus {
     std::vector<FileRecord> files;
     std::vector<LayerRecord> layers;
-    std::map<std::pair<std::string, int>, std::vector<ChannelRecord>> layerChannels;
+    std::map<std::pair<std::string, int>, std::vector<ChannelRecord>>
+        layerChannels;
     std::map<std::string, std::vector<ChannelRecord>> compositeChannels;
 };
 
@@ -270,8 +274,8 @@ void flatten(const std::vector<psd::Layer>& layers, int parent, int depth,
     return expected.size() == 5U && flagText(actual) == expected;
 }
 
-[[nodiscard]] const psd::Channel* findChannel(const std::vector<psd::Channel>& channels,
-                                              std::int16_t id) {
+[[nodiscard]] const psd::Channel*
+findChannel(const std::vector<psd::Channel>& channels, std::int16_t id) {
     for (const auto& channel : channels) {
         if (channel.id == id) {
             return &channel;
@@ -282,120 +286,115 @@ void flatten(const std::vector<psd::Layer>& layers, int parent, int depth,
 
 } // namespace
 
-PSD_TEST(ae_importable_corpus_matches_psd_tools) {
+using psdtest::requireDocument;
+
+TEST_CASE("ae_importable_corpus_matches_psd_tools", "[parity]") {
     Corpus corpus;
     // loadCorpus appends to the corpus, so evaluate it once: REQUIRE tests its
     // condition twice.
     const bool loaded = loadCorpus(corpus);
-    REQUIRE(ctx, loaded);
-    REQUIRE(ctx, corpus.files.size() >= 6U);
+    REQUIRE(loaded);
+    REQUIRE(corpus.files.size() >= 6U);
 
     for (const auto& file : corpus.files) {
         // This is the shape AnimeEffects' loader accepts; if a fixture stops
         // matching it, the corpus is no longer the migration guard.
-        CHECK_EQ(ctx, file.version, 1);
-        CHECK_EQ(ctx, file.mode, 3); // RGB
-        CHECK_EQ(ctx, file.depth, 8);
+        CHECK(file.version == 1);
+        CHECK(file.mode == 3); // RGB
+        CHECK(file.depth == 8);
 
-        auto document = psdtest::requireDocument(ctx, file.name);
-        REQUIRE(ctx, document.has_value());
-        CHECK_EQ(ctx, document->header.version, file.version);
-        CHECK_EQ(ctx, document->header.width, file.width);
-        CHECK_EQ(ctx, document->header.height, file.height);
-        CHECK_EQ(ctx, document->header.depth, file.depth);
-        CHECK_EQ(ctx, document->header.colorMode, file.mode);
-        CHECK_EQ(ctx, document->header.channels, file.channels);
-        REQUIRE(ctx, document->composite != nullptr);
-        CHECK_EQ(ctx, document->composite->compression, file.compression);
+        const psd::Document document = requireDocument(file.name);
+        CHECK(document.header.version == file.version);
+        CHECK(document.header.width == file.width);
+        CHECK(document.header.height == file.height);
+        CHECK(document.header.depth == file.depth);
+        CHECK(document.header.colorMode == file.mode);
+        CHECK(document.header.channels == file.channels);
+        REQUIRE(document.composite != nullptr);
+        CHECK(document.composite->compression == file.compression);
         // A valid AE-importable file must not gain a diagnostic.
-        if (!document->diagnostics.empty()) {
-            ctx.fail(file.name + ": " +
-                         std::to_string(document->diagnostics.size()) +
+        if (!document.diagnostics.empty()) {
+            FAIL_CHECK(file.name + ": " +
+                         std::to_string(document.diagnostics.size()) +
                          " diagnostic(s) on a valid file; first: " +
-                         document->diagnostics.items().front().message,
-                     __FILE__, __LINE__);
+                         document.diagnostics.items().front().message);
         }
-        CHECK_EQ(ctx, document->diagnostics.size(), 0U);
+        CHECK(document.diagnostics.size() == 0U);
 
         std::vector<FlatLayer> flat;
-        flatten(document->layers, -1, 0, flat);
+        flatten(document.layers, -1, 0, flat);
         std::size_t expectedLayers = 0;
         for (const auto& layer : corpus.layers) {
             if (layer.file == file.name) {
                 ++expectedLayers;
             }
         }
-        CHECK_EQ(ctx, flat.size(), expectedLayers);
+        CHECK(flat.size() == expectedLayers);
         if (!flat.empty()) {
-            CHECK_EQ(ctx, flat.size(),
-                     static_cast<std::size_t>(file.layers));
+            CHECK(flat.size() == static_cast<std::size_t>(file.layers));
         }
 
         for (const auto& expected : corpus.layers) {
             if (expected.file != file.name) {
                 continue;
             }
-            REQUIRE(ctx, static_cast<std::size_t>(expected.index) <
+            REQUIRE(static_cast<std::size_t>(expected.index) <
                              flat.size());
             const FlatLayer& actual = flat[static_cast<std::size_t>(
                 expected.index)];
-            const std::string scope =
-                file.name + " layer[" + std::to_string(expected.index) + "] \"" +
-                expected.name + "\"";
-            CHECK_EQ(ctx, actual.index, expected.index);
-            CHECK_EQ(ctx, actual.parent, expected.parent);
-            CHECK_EQ(ctx, actual.depth, expected.depth);
+            const std::string scope = file.name + " layer[" +
+                                      std::to_string(expected.index) + "] \"" +
+                                      expected.name + "\"";
+            CHECK(actual.index == expected.index);
+            CHECK(actual.parent == expected.parent);
+            CHECK(actual.depth == expected.depth);
             if (actual.layer->displayName() != expected.name) {
-                ctx.fail(scope + ": name [" + actual.layer->displayName() +
-                             "] expected [" + expected.name + "]",
-                         __FILE__, __LINE__);
+                FAIL_CHECK(scope + ": name [" + actual.layer->displayName() +
+                             "] expected [" + expected.name + "]");
             }
-            CHECK_EQ(ctx, actual.layer->psdId, expected.id);
-            CHECK(ctx, actual.layer->rect == expected.rect);
+            CHECK(actual.layer->psdId == expected.id);
+            CHECK(actual.layer->rect == expected.rect);
             if (expected.group) {
-                CHECK(ctx, actual.layer->groupSection.has_value());
+                CHECK(actual.layer->groupSection.has_value());
             }
-            CHECK_EQ(ctx, actual.layer->opacity, expected.opacity);
-            CHECK_EQ(ctx, actual.layer->fillOpacity, expected.fill);
-            CHECK_EQ(ctx, psd::fourccToString(actual.layer->blendMode),
-                     expected.blend);
-            CHECK_EQ(ctx, actual.layer->clipping, expected.clipping);
-            CHECK_EQ(ctx, actual.layer->flags, expected.flags);
-            CHECK_EQ(ctx, actual.layer->isGroup(), expected.group);
-            CHECK_EQ(ctx, actual.layer->visible(), expected.visible);
-            CHECK_EQ(ctx, actual.layer->mask.has_value(),
-                     expected.mask.present);
+            CHECK(actual.layer->opacity == expected.opacity);
+            CHECK(actual.layer->fillOpacity == expected.fill);
+            CHECK(psd::fourccToString(actual.layer->blendMode) ==
+                  expected.blend);
+            CHECK(actual.layer->clipping == expected.clipping);
+            CHECK(actual.layer->flags == expected.flags);
+            CHECK(actual.layer->isGroup() == expected.group);
+            CHECK(actual.layer->visible() == expected.visible);
+            CHECK(actual.layer->mask.has_value() == expected.mask.present);
             if (expected.mask.present) {
-                REQUIRE(ctx, actual.layer->mask.has_value());
+                REQUIRE(actual.layer->mask.has_value());
                 const psd::Mask& mask = *actual.layer->mask;
-                CHECK(ctx, mask.rect == expected.mask.rect);
-                CHECK_EQ(ctx, mask.defaultColor, expected.mask.defaultColor);
+                CHECK(mask.rect == expected.mask.rect);
+                CHECK(mask.defaultColor == expected.mask.defaultColor);
                 const bool maskBits[5] = {
                     mask.positionRelativeToLayer(), mask.disabled(),
                     mask.inverted(), mask.fromRender(),
                     mask.parametersApplied()};
                 if (!flagsMatch(maskBits, expected.mask.flags)) {
-                    ctx.fail(scope + ": mask flags [" + flagText(maskBits) +
-                                 "] expected [" + expected.mask.flags + "]",
-                             __FILE__, __LINE__);
+                    FAIL_CHECK(scope + ": mask flags [" + flagText(maskBits) +
+                                 "] expected [" + expected.mask.flags + "]");
                 }
-                CHECK(ctx, flagsMatch(maskBits, expected.mask.flags));
-                CHECK_EQ(ctx, mask.hasReal, expected.mask.real);
+                CHECK(flagsMatch(maskBits, expected.mask.flags));
+                CHECK(mask.hasReal == expected.mask.real);
                 if (expected.mask.real) {
-                    CHECK(ctx, mask.realRect == expected.mask.realRect);
-                    CHECK_EQ(ctx, static_cast<int>(mask.realUserBackground),
-                             expected.mask.realDefault);
+                    CHECK(mask.realRect == expected.mask.realRect);
+                    CHECK(static_cast<int>(mask.realUserBackground) ==
+                          expected.mask.realDefault);
                     const bool realBits[5] = {
                         mask.realPositionRelativeToLayer(),
                         mask.realDisabled(), mask.realInverted(),
                         mask.realFromRender(), mask.realParametersApplied()};
                     if (!flagsMatch(realBits, expected.mask.realFlags)) {
-                        ctx.fail(scope + ": real mask flags [" +
+                        FAIL_CHECK(scope + ": real mask flags [" +
                                      flagText(realBits) + "] expected [" +
-                                     expected.mask.realFlags + "]",
-                                 __FILE__, __LINE__);
+                                     expected.mask.realFlags + "]");
                     }
-                    CHECK(ctx, flagsMatch(realBits, expected.mask.realFlags));
+                    CHECK(flagsMatch(realBits, expected.mask.realFlags));
                 }
             }
 
@@ -409,58 +408,54 @@ PSD_TEST(ae_importable_corpus_matches_psd_tools) {
                 const psd::Channel* channel =
                     findChannel(actual.layer->channels, recorded.id);
                 if (channel == nullptr) {
-                    ctx.fail(scope + ": channel " +
-                                 std::to_string(recorded.id) + " missing",
-                             __FILE__, __LINE__);
+                    FAIL_CHECK(scope + ": channel " +
+                                 std::to_string(recorded.id) + " missing");
                     continue;
                 }
                 if (!channel->decoded()) {
-                    ctx.fail(scope + ": channel " +
+                    FAIL_CHECK(scope + ": channel " +
                                  std::to_string(recorded.id) +
-                                 " is not decoded",
-                             __FILE__, __LINE__);
+                                 " is not decoded");
                     continue;
                 }
-                CHECK_EQ(ctx, channel->data->width, recorded.width);
-                CHECK_EQ(ctx, channel->data->height, recorded.height);
-                CHECK_EQ(ctx, fnv1a64(channel->data->bytes), recorded.hash);
+                CHECK(channel->data->width == recorded.width);
+                CHECK(channel->data->height == recorded.height);
+                CHECK(fnv1a64(channel->data->bytes) == recorded.hash);
                 ++checked;
             }
-            CHECK_EQ(ctx, checked, channels->second.size());
+            CHECK(checked == channels->second.size());
         }
 
         const auto composite = corpus.compositeChannels.find(file.name);
-        REQUIRE(ctx, composite != corpus.compositeChannels.end());
-        CHECK_EQ(ctx, document->composite->channels.size(),
-                 composite->second.size());
+        REQUIRE(composite != corpus.compositeChannels.end());
+        CHECK(document.composite->channels.size() == composite->second.size());
         for (const auto& recorded : composite->second) {
-            REQUIRE(ctx, static_cast<std::size_t>(recorded.id) <
-                             document->composite->channels.size());
+            REQUIRE(static_cast<std::size_t>(recorded.id) <
+                             document.composite->channels.size());
             const psd::Channel& channel =
-                document->composite->channels[static_cast<std::size_t>(
+                document.composite->channels[static_cast<std::size_t>(
                     recorded.id)];
-            CHECK_EQ(ctx, channel.id, recorded.id);
+            CHECK(channel.id == recorded.id);
             if (!channel.decoded()) {
-                ctx.fail(file.name + ": composite channel " +
-                             std::to_string(recorded.id) + " is not decoded",
-                         __FILE__, __LINE__);
+                FAIL_CHECK(file.name + ": composite channel " +
+                             std::to_string(recorded.id) + " is not decoded");
                 continue;
             }
-            CHECK_EQ(ctx, channel.data->width, recorded.width);
-            CHECK_EQ(ctx, channel.data->height, recorded.height);
-            CHECK_EQ(ctx, fnv1a64(channel.data->bytes), recorded.hash);
+            CHECK(channel.data->width == recorded.width);
+            CHECK(channel.data->height == recorded.height);
+            CHECK(fnv1a64(channel.data->bytes) == recorded.hash);
         }
     }
 }
 
-PSD_TEST(ae_importable_corpus_lazy_decode_matches_psd_tools) {
+TEST_CASE("ae_importable_corpus_lazy_decode_matches_psd_tools", "[parity]") {
     // The same ground truth, decoded one channel at a time through Reader.
     // These files are raw/RLE, so a lazy read must produce exactly the bytes
     // psd-tools recorded and must not add a diagnostic.
     Corpus corpus;
     const bool loaded = loadCorpus(corpus);
-    REQUIRE(ctx, loaded);
-    REQUIRE(ctx, corpus.files.size() >= 6U);
+    REQUIRE(loaded);
+    REQUIRE(corpus.files.size() >= 6U);
 
     psd::ReadOptions options;
     options.lazyChannels = true;
@@ -469,25 +464,23 @@ PSD_TEST(ae_importable_corpus_lazy_decode_matches_psd_tools) {
         auto reader =
             psd::Reader::open(psdtest::fixturePath(file.name), options);
         if (!reader.ok()) {
-            ctx.fail(file.name + ": Reader::open failed: " +
+            FAIL_CHECK(file.name + ": Reader::open failed: " +
                          psd::errorCodeName(reader.status().code) + ": " +
-                         reader.status().message,
-                     __FILE__, __LINE__);
+                         reader.status().message);
             continue;
         }
         const psd::Reader& source = reader.value();
         const psd::Document& document = source.document();
         if (!document.diagnostics.empty()) {
-            ctx.fail(file.name + ": " +
+            FAIL_CHECK(file.name + ": " +
                          std::to_string(document.diagnostics.size()) +
                          " diagnostic(s) on a valid lazy file; first: " +
-                         document.diagnostics.items().front().message,
-                     __FILE__, __LINE__);
+                         document.diagnostics.items().front().message);
         }
-        CHECK_EQ(ctx, document.diagnostics.size(), 0U);
-        CHECK_EQ(ctx, document.header.version, file.version);
-        CHECK_EQ(ctx, document.header.width, file.width);
-        CHECK_EQ(ctx, document.header.height, file.height);
+        CHECK(document.diagnostics.size() == 0U);
+        CHECK(document.header.version == file.version);
+        CHECK(document.header.width == file.width);
+        CHECK(document.header.height == file.height);
 
         std::vector<FlatLayer> flat;
         flatten(document.layers, -1, 0, flat);
@@ -497,13 +490,13 @@ PSD_TEST(ae_importable_corpus_lazy_decode_matches_psd_tools) {
             }
             const std::string scope =
                 file.name + " layer[" + std::to_string(expected.index) + "]";
-            REQUIRE(ctx, static_cast<std::size_t>(expected.index) <
+            REQUIRE(static_cast<std::size_t>(expected.index) <
                              flat.size());
             const FlatLayer& actual = flat[static_cast<std::size_t>(
                 expected.index)];
-            CHECK_EQ(ctx, actual.index, expected.index);
-            CHECK_EQ(ctx, actual.parent, expected.parent);
-            CHECK_EQ(ctx, actual.depth, expected.depth);
+            CHECK(actual.index == expected.index);
+            CHECK(actual.parent == expected.parent);
+            CHECK(actual.depth == expected.depth);
 
             const auto channels =
                 corpus.layerChannels.find({file.name, expected.index});
@@ -514,55 +507,51 @@ PSD_TEST(ae_importable_corpus_lazy_decode_matches_psd_tools) {
                 const psd::Channel* channel =
                     findChannel(actual.layer->channels, recorded.id);
                 if (channel == nullptr) {
-                    ctx.fail(scope + ": channel " +
-                                 std::to_string(recorded.id) + " missing",
-                             __FILE__, __LINE__);
+                    FAIL_CHECK(scope + ": channel " +
+                                 std::to_string(recorded.id) + " missing");
                     continue;
                 }
                 if (channel->decoded()) {
-                    ctx.fail(scope + ": channel " +
+                    FAIL_CHECK(scope + ": channel " +
                                  std::to_string(recorded.id) +
-                                 " was decoded eagerly by a lazy read",
-                             __FILE__, __LINE__);
+                                 " was decoded eagerly by a lazy read");
                     continue;
                 }
                 auto decoded = source.decodeChannel(*channel);
                 if (!decoded.ok()) {
-                    ctx.fail(scope + ": channel " +
+                    FAIL_CHECK(scope + ": channel " +
                                  std::to_string(recorded.id) +
                                  " lazy decode failed: " +
                                  std::string(psd::errorCodeName(
                                      decoded.status().code)) +
-                                 ": " + decoded.status().message,
-                             __FILE__, __LINE__);
+                                 ": " + decoded.status().message);
                     continue;
                 }
-                CHECK_EQ(ctx, decoded.value()->width, recorded.width);
-                CHECK_EQ(ctx, decoded.value()->height, recorded.height);
-                CHECK_EQ(ctx, fnv1a64(decoded.value()->bytes), recorded.hash);
+                CHECK(decoded.value()->width == recorded.width);
+                CHECK(decoded.value()->height == recorded.height);
+                CHECK(fnv1a64(decoded.value()->bytes) == recorded.hash);
                 ++decodedChannels;
             }
         }
 
         const auto composite = corpus.compositeChannels.find(file.name);
-        REQUIRE(ctx, composite != corpus.compositeChannels.end());
+        REQUIRE(composite != corpus.compositeChannels.end());
         for (const auto& recorded : composite->second) {
             auto decoded = source.decodeCompositeChannel(recorded.id);
             if (!decoded.ok()) {
-                ctx.fail(file.name + ": composite channel " +
+                FAIL_CHECK(file.name + ": composite channel " +
                              std::to_string(recorded.id) +
                              " lazy decode failed: " +
                              std::string(
                                  psd::errorCodeName(decoded.status().code)) +
-                             ": " + decoded.status().message,
-                         __FILE__, __LINE__);
+                             ": " + decoded.status().message);
                 continue;
             }
-            CHECK_EQ(ctx, decoded.value()->width, recorded.width);
-            CHECK_EQ(ctx, decoded.value()->height, recorded.height);
-            CHECK_EQ(ctx, fnv1a64(decoded.value()->bytes), recorded.hash);
+            CHECK(decoded.value()->width == recorded.width);
+            CHECK(decoded.value()->height == recorded.height);
+            CHECK(fnv1a64(decoded.value()->bytes) == recorded.hash);
             ++decodedChannels;
         }
     }
-    CHECK(ctx, decodedChannels >= 35U);
+    CHECK(decodedChannels >= 35U);
 }

@@ -717,6 +717,14 @@ sidecars stay in the app.
 - Fixtures generated with psd-tools (dev-only), Photoshop versions named in each
   consumer's compatibility matrix, CC0/public-domain PSDs, and synthetic edge
   cases.
+- Test framework: **Catch2 v3**, a test-only `PRIVATE` dependency that consumers
+  never see (`tests/CMakeLists.txt` requires the CMake package and says so when
+  it is missing; `-DPSD_CORE_BUILD_TESTS=OFF` avoids it entirely). Every
+  `TEST_CASE` is its own ctest entry, labelled `unit`, `fuzz`, or `parity`, with
+  a per-case `TIMEOUT` at 2x the group's budget, so `ctest -R`, `-L`, `-j`, and
+  per-case JUnit output all work. `tests/fixture_util.h` and
+  `tests/writer_support.h` are the shared helpers; there is no hand-rolled
+  assert/main harness.
 - Coverage: PSD/PSB; Bitmap/grayscale/Indexed/RGB/CMYK/Multichannel/Duotone/Lab;
   1/8/16/32-bit read and write; layers/groups/masks/IDs; clipping; group blend;
   unknown blocks; raw/RLE/ZIP/ZIP-with-prediction channels; sample-depth
