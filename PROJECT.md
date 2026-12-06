@@ -181,8 +181,8 @@ configure-time requirement:
   `Z_PREFIX` when the system has none, so the objects live inside psd-core and
   cannot collide with another zlib in the process.
 - `PSD_CORE_ENABLE_ZIP=OFF` builds with no zlib dependency at all. Raw and RLE
-  channels, and the whole document structure, still read. Reading a channel,
-  mask, or merged image that is ZIP-compressed then fails with
+  channels, and the whole document structure, still read and write. Reading a
+  channel, mask, or merged image that is ZIP-compressed then fails with
   `ErrorCode::UnsupportedFeature` and a message naming the option; it never
   returns empty channel data as if the decode had succeeded. Structure-only
   reads (`decodeChannels=false`, `decodeComposite=false`) still succeed.
@@ -195,6 +195,10 @@ ZIP **writing** is implemented for 8/16/32-bit channels and composites when
 the build has zlib. Without zlib a ZIP-selected channel fails with
 `UnsupportedFeature`; the writer never silently changes the requested
 compression. A caller can re-encode by selecting raw or RLE (section 1.2).
+That failure is a compile-time branch (`PSD_CORE_HAS_ZIP`), not a runtime
+check, and `tools/test-nozip.sh` is the gate that keeps it honest: it
+configures, builds, links and runs the whole suite with ZIP off, and fails
+unless the ZIP-off cases are the ones that ran.
 
 Fixtures in `tests/fixtures/` cover 8/16/32-bit PSD and PSB ZIP and
 ZIP-with-prediction layers, a ZIP layer mask, a four-channel merged composite,
@@ -730,7 +734,10 @@ sidecars stay in the app.
   unknown blocks; raw/RLE/ZIP/ZIP-with-prediction channels; sample-depth
   conversion; malformed/truncated files; oversized dimensions; writer
   round-trips. The same suite runs with `PSD_CORE_ENABLE_ZIP=OFF`, where ZIP
-  fixtures assert `ErrorCode::UnsupportedFeature` instead of decoded samples.
+  fixtures assert `ErrorCode::UnsupportedFeature` instead of decoded samples
+  and the writer asserts the same code for a ZIP-selected channel;
+  `tools/test-nozip.sh` is the CI gate for that configuration (it fails unless
+  the ZIP-off cases are in the suite and the ZIP-enabled ones are not).
 - Source-consumption acceptance: `tools/test-consumer.sh` builds
   `examples/consumer` in a temporary directory through a vendored snapshot
   (`add_subdirectory`), `FetchContent`, and `find_package` against a temporary

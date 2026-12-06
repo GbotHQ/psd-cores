@@ -65,6 +65,18 @@ All notable changes to psd-core are recorded here. The format follows
 
 ### Fixed
 
+- `PSD_CORE_ENABLE_ZIP=OFF` now links. `src/writer/writer.cpp` called
+  `detail::encodeZipChannel`, `detail::applyZipPrediction` and
+  `detail::encodeZlibStream` unconditionally while `zip_codec.cpp` is only
+  compiled with ZIP support, so the library archive built but every executable
+  linking it failed with undefined references. The writer's ZIP calls are now
+  behind `PSD_CORE_HAS_ZIP`; a no-zlib build refuses a `Zip` or `ZipPrediction`
+  channel or merged image with `ErrorCode::UnsupportedFeature` naming the
+  option, and keeps writing raw and RLE. `tools/test-nozip.sh` is the gate: it
+  configures, builds, links and runs the suite with ZIP off, and fails unless
+  the ZIP-off cases are in the suite and the ZIP-enabled ones are not. The
+  no-zlib test branches (now including
+  `writer_refuses_zip_channels_without_zlib`) actually run.
 - A no-zlib build no longer fails at configure time on a hard
   `find_package(ZLIB REQUIRED)`; the ZIP feature is the only thing that turns
   off, and the configure step says so.

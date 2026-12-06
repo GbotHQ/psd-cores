@@ -119,6 +119,35 @@ jobs:
           work="$RUNNER_TEMP/psd-core-consumer"
           bash tools/test-consumer.sh --work "$work"
 
+  no-zip:
+    name: no-zip gate (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: provision
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+          # The suite needs Catch2 v3 (test-only, see tests/CMakeLists.txt).
+          if ! sudo apt-get install -y -qq libcatch2-dev; then
+            echo "::error::Catch2 v3 is not packaged for this runner image; the test suite needs it (libcatch2-dev on Ubuntu 26.04+)."
+            exit 1
+          fi
+      # This job is the gate, not the matrix entry: it configures, builds,
+      # links and runs the suite with ZIP off, and fails unless the ZIP-off
+      # cases are the ones that ran. The library compiled without zlib but
+      # failed to link for a long time because nothing checked either.
+      - name: no-zip configure, build, link, test
+        run: |
+          set -euo pipefail
+          CTEST_PARALLEL_LEVEL=4 bash tools/test-nozip.sh \
+            --release --build-dir build-nozip
+      - name: consumer test (no install, empty CMAKE_PREFIX_PATH)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/psd-core-consumer"
+          bash tools/test-consumer.sh --work "$work"
+
   shared:
     name: shared library (linux)
     runs-on: ubuntu-latest
