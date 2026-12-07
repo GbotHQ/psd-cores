@@ -173,7 +173,15 @@ jobs:
       - name: install and check SONAME
         run: |
           set -euo pipefail
-          cmake --install build --prefix "$RUNNER_TEMP/psd-core-shared"
-          test -f "$RUNNER_TEMP/psd-core-shared/lib/libpsd-core.so.0.1.0"
-          test -L "$RUNNER_TEMP/psd-core-shared/lib/libpsd-core.so.0"
-          test -L "$RUNNER_TEMP/psd-core-shared/lib/libpsd-core.so"
+          prefix="$RUNNER_TEMP/psd-core-shared"
+          cmake --install build --prefix "$prefix"
+          # The version lives in CMakeLists.txt's project(VERSION), so read it back
+          # from the installed library instead of repeating it here: a hardcoded
+          # name silently rots (this step asserted 0.1.0 while the project was
+          # 0.2.0, so it could not pass).
+          library=$(ls "$prefix"/lib/libpsd-core.so.*.*.* | head -n 1)
+          soname=$(readelf -d "$library" | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p')
+          test -n "$soname"
+          test -f "$prefix/lib/$soname"
+          test -L "$prefix/lib/$(printf '%s' "$soname" | sed 's/\.[0-9]*$//')"
+          test -L "$prefix/lib/libpsd-core.so"
