@@ -152,7 +152,7 @@ ctest --test-dir build --output-on-failure
 
 The suite is offline and uses the generated fixtures in `tests/fixtures/`.
 `PSD_CORE_ENABLE_ZIP=OFF` builds the same suite with the ZIP-specific cases
-switched to the unsupported-feature assertions. That configuration is a gate,
+switched to the unsupported-feature assertions. That configuration is tested,
 not an afterthought: `tools/test-nozip.sh` configures, builds, links and runs
 it, and fails unless the ZIP-off cases are the ones that ran (the writer once
 compiled without zlib but did not link).

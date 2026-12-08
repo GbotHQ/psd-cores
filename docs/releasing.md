@@ -48,7 +48,7 @@ dirty tree: the consumer test builds committed content via `git archive` and
    ```
 
 3. **Full suite, no zlib** (the configuration an application without zlib
-   uses). `tools/test-nozip.sh` is the gate: it configures, builds, links and
+   uses). `tools/test-nozip.sh` is the test: it configures, builds, links and
    runs the suite, and fails unless the ZIP-off cases are the ones that ran
    (the writer once compiled without zlib but did not link).
 
@@ -74,7 +74,7 @@ dirty tree: the consumer test builds committed content via `git archive` and
    ctest --test-dir build-shared --output-on-failure
    ```
 
-5. **Clean-consumer acceptance test.** This is the release gate: it fails if a
+5. **Clean-consumer acceptance test.** This is the release test: it fails if a
    local install is discoverable or if any consumption path picks up the wrong
    psd-core.
 

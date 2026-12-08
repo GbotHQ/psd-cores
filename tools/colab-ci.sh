@@ -9,8 +9,9 @@
 #
 # The script creates (or reuses) one session, uploads a source tarball, builds
 # with Unix Makefiles, runs ctest, prints the tail, and stops the session.
-# It is intentionally not part of the normal local gate; use it when the local
-# gate is saturated or when you do not want to spend local CPU on psd-cores.
+# It is intentionally not part of the normal local test run; use it when the
+# heavygate queue is saturated or when you do not want to spend local CPU on
+# psd-cores.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

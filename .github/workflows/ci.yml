@@ -120,7 +120,7 @@ jobs:
           bash tools/test-consumer.sh --work "$work"
 
   no-zip:
-    name: no-zip gate (linux)
+    name: no-zip test (linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -133,7 +133,7 @@ jobs:
             echo "::error::Catch2 v3 is not packaged for this runner image; the test suite needs it (libcatch2-dev on Ubuntu 26.04+)."
             exit 1
           fi
-      # This job is the gate, not the matrix entry: it configures, builds,
+      # This job tests what the matrix entry does not: it configures, builds,
       # links and runs the suite with ZIP off, and fails unless the ZIP-off
       # cases are the ones that ran. The library compiled without zlib but
       # failed to link for a long time because nothing checked either.

@@ -7,7 +7,7 @@
 #
 #   MEMGATE_NO_ULIMIT=1 heavygate --profile -- fuzz/run_campaign.sh
 #
-# Run the campaign inside the gated exclusive lane. ASan reserves a very large
+# Run the campaign as an exclusive job. ASan reserves a very large
 # virtual shadow region, so the process needs MEMGATE_NO_ULIMIT=1 (memgate
 # documents this for sanitizers); the systemd scope still caps resident memory.
 #
@@ -35,9 +35,9 @@ cmake -S "$root" -B "$build" -G Ninja \
     -DCMAKE_C_COMPILER=clang \
     -DCMAKE_CXX_COMPILER=clang++ >/dev/null
 
-# Nested heavygate with flags is not safe inside an outer gated job (the inner
-# call would wait for the outer job's exclusive marker), so build directly when
-# the campaign already runs under heavygate and use the build lane otherwise.
+# Nested heavygate with flags is not safe inside an outer heavygate job (the
+# inner call would wait for the outer job to finish), so build directly when
+# the campaign already runs under heavygate and use a --build job otherwise.
 if [[ "${HEAVYGATE_HELD:-0}" == "1" ]]; then
     cmake --build "$build" -j8
 elif command -v heavygate >/dev/null 2>&1; then

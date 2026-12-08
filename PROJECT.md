@@ -196,7 +196,7 @@ the build has zlib. Without zlib a ZIP-selected channel fails with
 `UnsupportedFeature`; the writer never silently changes the requested
 compression. A caller can re-encode by selecting raw or RLE (section 1.2).
 That failure is a compile-time branch (`PSD_CORE_HAS_ZIP`), not a runtime
-check, and `tools/test-nozip.sh` is the gate that keeps it honest: it
+check, and `tools/test-nozip.sh` is the test that keeps it honest: it
 configures, builds, links and runs the whole suite with ZIP off, and fails
 unless the ZIP-off cases are the ones that ran.
 
@@ -403,8 +403,8 @@ auto plane = reader.value().decodeChannel(red);          // per-call budget
    be used as a reference or base, with notices preserved.
 9. **No Python at runtime.** Python is allowed only for development validation
    and corpus generation.
-10. **Fuzz and corpus gates.** A parser change without a fixture or fuzz
-    coverage is incomplete.
+10. **Fuzz and corpus tests.** A parser change without a fixture or fuzz test
+    is incomplete.
 
 ## 3. Scope
 
@@ -736,7 +736,7 @@ sidecars stay in the app.
   round-trips. The same suite runs with `PSD_CORE_ENABLE_ZIP=OFF`, where ZIP
   fixtures assert `ErrorCode::UnsupportedFeature` instead of decoded samples
   and the writer asserts the same code for a ZIP-selected channel;
-  `tools/test-nozip.sh` is the CI gate for that configuration (it fails unless
+  `tools/test-nozip.sh` is the CI test for that configuration (it fails unless
   the ZIP-off cases are in the suite and the ZIP-enabled ones are not).
 - Source-consumption acceptance: `tools/test-consumer.sh` builds
   `examples/consumer` in a temporary directory through a vendored snapshot
@@ -785,15 +785,15 @@ cmake -S . -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DPSD_CORE_BUILD_FUZZERS=ON \
     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
 
-# The campaign configures, builds, and runs both targets in one gated job.
+# The campaign configures, builds, and runs both targets in one job.
 # MEMGATE_NO_ULIMIT=1 gives ASan its virtual shadow mapping; the scope still
 # caps resident memory. 180 s per target is the default below:
 PSD_FUZZ_SECONDS=180 MEMGATE_NO_ULIMIT=1 heavygate --profile -- fuzz/run_campaign.sh
 ```
 
 The campaign script builds directly when it already runs under heavygate and
-uses the build lane otherwise; a nested `heavygate --build --` inside a gated
-job would wait for that job's own exclusive marker.
+uses a `--build` job otherwise; a nested `heavygate --build --` inside an
+outer heavygate job would wait for that job to finish.
 
 The 0.1.0 bounded campaign used 120-180 s per target with `-timeout=10`,
 `-max_len=262144`, the fixture corpus plus generated seeds, and mutations. It
@@ -898,7 +898,7 @@ At 0.1.0 all 36 PSD/PSB files in the Sunder/Mica/AnimeEffects/see-through
 checkouts read successfully with a 4 GiB budget, and all 36 reproduced the same
 model digest after a writer round-trip (0 unsupported, 0 mismatches).
 `psd-core-bench` prints per-file minimum/median/mean read time, decoded channel
-bytes, and the process peak RSS; it is a report, not a ctest gate, and makes no
+bytes, and the process peak RSS; it is a report, not a ctest entry, and makes no
 timing assertions. The 0.2.0 measurements are recorded in section 8.5.
 
 ### 8.4 Known unsupported paths
@@ -951,7 +951,7 @@ baseline. Both hold with three orders of magnitude of headroom. AnimeEffects
 also converts to `QImage`, which psd-core deliberately does not do, so a
 parse-only comparison would not be like-for-like even if it were available.
 
-The numbers are a report, not a gate: `psd-core-bench` is a development tool
+The numbers are a report, not a test: `psd-core-bench` is a development tool
 and no ctest case asserts a timing threshold.
 
 Authoring-time encoder cross-check (psd-tools 1.26.0, a separate implementation):
@@ -1031,7 +1031,7 @@ planes. Decoding every channel on demand is about 7% slower than the eager
 bulk path, as expected from per-call setup. Time to structure is three orders
 of magnitude lower (0.038 ms versus 40.8 ms), and a caller that keeps one plane
 instead of all of them stays near the file size rather than the decoded size.
-These numbers are a report, not a ctest gate. The bench ran through `heavygate`
+These numbers are a report, not a ctest entry. The bench ran through `heavygate`
 (`--tree build`) on this host; medians move with host load.
 
 ## 9. Licensing

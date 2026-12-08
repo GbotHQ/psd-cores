@@ -127,8 +127,8 @@ fresh one."
 pass "configure resolved PSD_CORE_ZIP_ENABLED=OFF without looking for zlib"
 
 if [[ $run_build -eq 1 ]]; then
-    # No --parallel: CMAKE_BUILD_PARALLEL_LEVEL is what heavygate's memgate
-    # lane sets, and a fixed -j here would overrun the slot the gate gave us.
+    # No --parallel: CMAKE_BUILD_PARALLEL_LEVEL is what heavygate sets for the
+    # job, and a fixed -j here would overrun the slot heavygate gave us.
     # Every default target is built, so the library, psd-core-tests and the
     # tools all have to link.
     cmake --build "$build_dir" --config "$build_type" || fail "build failed"
@@ -139,7 +139,7 @@ else
 fi
 
 if [[ $run_test -eq 0 ]]; then
-    pass "no-zip gate (build only)"
+    pass "no-zip test (build only)"
     exit 0
 fi
 
@@ -186,4 +186,4 @@ jobs=${CTEST_PARALLEL_LEVEL:-4}
 ctest --test-dir "$build_dir" -C "$build_type" -j "$jobs" \
     --output-on-failure || fail "the no-zip suite failed"
 
-pass "no-zip gate (PSD_CORE_ENABLE_ZIP=OFF configures, links, and passes)"
+pass "no-zip test (PSD_CORE_ENABLE_ZIP=OFF configures, links, and passes)"

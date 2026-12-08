@@ -6,7 +6,7 @@
 // It reads every path given (or every file listed by --corpus), then times N
 // in-memory parses of each file and reports the minimum, median, and mean wall
 // time, the decoded channel bytes, and the process peak RSS. Nothing asserts a
-// timing threshold: the numbers are for a report, not a flaky gate.
+// timing threshold: the numbers are a report, not a test.
 #include "psd/psd.h"
 
 #include <algorithm>
